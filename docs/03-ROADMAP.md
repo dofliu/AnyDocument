@@ -134,6 +134,7 @@
 - [x] **T100 FastAPI 骨架**：健康檢查、上傳（大小限制）、文件工作階段儲存（暫存目錄 + TTL）、下載、OpenAPI。相依：T003
 - [x] **T101 檢視端點**：`/docs/{id}/info`、`/parts`、`/text`、`/render/{part}`（PNG/SVG）。相依：T100, T036
 - [x] **T102 轉換端點**：`/docs/{id}/convert?to=`。相依：T100, T031
+- [x] **T102b 部分轉換警示**：轉換只輸出第一頁/第一張工作表時，回應以 `X-Conversion-Partial`、`X-Conversion-Part-Unit`、`X-Conversion-Parts-Total` 標示，`/conversions` 清單以 `single_part` 標出這類目標；完整多檔輸出見 T105。相依：T102（由 T102 執行後依使用者回饋新增）
 - [ ] **T103 編輯端點**：以「操作 (operation) JSON」描述編輯，對應各格式編輯 API，支援 undo（版本快照）。相依：T100, T040, T050, T060, T070, T082
 - [ ] **T104 安全強化**：ZIP bomb、巨集剝除、MIME 驗證、速率限制；並加上儲存總量/工作階段數上限與 API 驗證（T100 骨架僅限制單檔大小、無驗證，預設只綁定 127.0.0.1）。相依：T100
 - [ ] **T105 多部件轉換輸出**：`/docs/{id}/convert` 支援 `pages=`/`sheet=` 選擇與「全部」輸出（PDF→每頁影像、XLSX→每工作表 CSV）打包為 ZIP；目前只輸出第一頁/第一個工作表。相依：T102（由 T102 執行時新增）

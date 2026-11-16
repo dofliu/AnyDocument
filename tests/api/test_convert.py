@@ -72,6 +72,7 @@ def test_conversions_csv(client: TestClient) -> None:
         "steps": ["csv->xlsx"],
         "available": True,
         "requires": [],
+        "single_part": None,
         "url": f"/docs/{doc_id}/convert?to=xlsx",
     }
     flags = [t["available"] for t in body["targets"]]
@@ -116,6 +117,8 @@ def test_convert_csv_to_json(client: TestClient) -> None:
     assert response.headers["x-conversion-steps"] == "csv->json"
     assert response.headers["x-conversion-cached"] == "false"
     assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-conversion-partial"] == "false"
+    assert "x-conversion-parts-total" not in response.headers
     rows = json.loads(response.content)
     assert rows == [{"名稱": "蘋果", "數量": 3}, {"名稱": "香蕉", "數量": 5}]
 
@@ -230,6 +233,79 @@ def test_convert_docx_to_pdf(client: TestClient, sample: Sample) -> None:
     assert response.headers["content-type"] == "application/pdf"
     assert response.headers["x-conversion-steps"] == "docx->pdf (libreoffice)"
     assert response.content.startswith(b"%PDF")
+
+
+# -- partial conversions ----------------------------------------------------------------
+
+
+def _partial_headers(response: Any) -> dict[str, str]:
+    return {k: v for k, v in response.headers.items() if k.startswith("x-conversion-part")}
+
+
+def test_convert_multipage_pdf_is_flagged_partial(client: TestClient, sample: Sample) -> None:
+    doc_id = _upload(client, "教材.pdf", sample("pdf").read_bytes())
+    assert client.get(f"/docs/{doc_id}/parts").json()["count"] == 2
+    targets = {t["format"]: t for t in client.get(f"/docs/{doc_id}/conversions").json()["targets"]}
+    assert targets["png"]["single_part"] == "page"
+    for _ in range(2):  # fresh and cached responses carry the same warning
+        response = client.get(f"/docs/{doc_id}/convert", params={"to": "png"})
+        assert response.status_code == 200, response.text
+        assert _partial_headers(response) == {
+            "x-conversion-partial": "true",
+            "x-conversion-part-unit": "page",
+            "x-conversion-parts-converted": "1",
+            "x-conversion-parts-total": "2",
+        }
+
+
+def test_convert_multisheet_xlsx_is_flagged_partial(client: TestClient, sample: Sample) -> None:
+    doc_id = _upload(client, "資料.xlsx", sample("xlsx").read_bytes())
+    targets = {t["format"]: t for t in client.get(f"/docs/{doc_id}/conversions").json()["targets"]}
+    assert targets["csv"]["single_part"] == targets["tsv"]["single_part"] == "sheet"
+    assert targets["json"]["single_part"] is None
+    for target in ("csv", "tsv"):
+        response = client.get(f"/docs/{doc_id}/convert", params={"to": target})
+        assert _partial_headers(response) == {
+            "x-conversion-partial": "true",
+            "x-conversion-part-unit": "sheet",
+            "x-conversion-parts-converted": "1",
+            "x-conversion-parts-total": "2",
+        }
+    complete = client.get(f"/docs/{doc_id}/convert", params={"to": "json"})
+    assert _partial_headers(complete) == {"x-conversion-partial": "false"}
+    assert len(json.loads(complete.content)) == 2  # both sheets are in the JSON
+
+
+def test_convert_single_part_sources_are_not_partial(client: TestClient, sample: Sample) -> None:
+    # One sheet -> CSV and one page -> PNG lose nothing.
+    xlsx_id = _upload(client, "a.csv", CSV)
+    one_sheet = client.post(f"/docs/{xlsx_id}/convert", params={"to": "xlsx"}).json()["id"]
+    response = client.get(f"/docs/{one_sheet}/convert", params={"to": "csv"})
+    assert _partial_headers(response) == {"x-conversion-partial": "false"}
+    png_id = _upload(client, "a.png", sample("png").read_bytes())
+    response = client.get(f"/docs/{png_id}/convert", params={"to": "webp"})
+    assert _partial_headers(response) == {"x-conversion-partial": "false"}
+
+
+def test_convert_to_session_reports_partial(client: TestClient, sample: Sample) -> None:
+    doc_id = _upload(client, "教材.pdf", sample("pdf").read_bytes())
+    response = client.post(f"/docs/{doc_id}/convert", params={"to": "png"})
+    assert response.status_code == 201, response.text
+    assert response.headers["x-conversion-partial"] == "true"
+    assert response.headers["x-conversion-parts-total"] == "2"
+
+
+@pytest.mark.requires("libreoffice")
+def test_convert_office_to_image_counts_rendition_pages(client: TestClient, sample: Sample) -> None:
+    doc_id = _upload(client, "簡報.pptx", sample("pptx").read_bytes())
+    response = client.get(f"/docs/{doc_id}/convert", params={"to": "png"})
+    assert response.status_code == 200, response.text
+    assert _partial_headers(response) == {
+        "x-conversion-partial": "true",
+        "x-conversion-part-unit": "page",
+        "x-conversion-parts-converted": "1",
+        "x-conversion-parts-total": "2",
+    }
 
 
 # -- POST /convert ----------------------------------------------------------------------

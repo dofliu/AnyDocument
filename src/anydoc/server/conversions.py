@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 
+import anydoc
 from anydoc.converters import load_builtin_converters
 from anydoc.core.convert import ConversionGraph, ConversionPathError, Converter, graph
 from anydoc.core.errors import AnyDocError, ExternalToolMissingError
@@ -67,6 +68,8 @@ class ConversionTarget:
     available: bool
     requires: tuple[str, ...]
     """External tools the chain needs that are not installed (empty when available)."""
+    single_part: str = ""
+    """Unit (``page``, ``sheet``) of which only the first is converted; empty if all are."""
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,18 @@ class ConvertedFile:
     media_type: str
     steps: tuple[str, ...]
     cached: bool
+    partial: bool = False
+    """Whether content was left out: only the first of several pages/sheets was converted."""
+    part_unit: str = ""
+    """The unit left out (``page``, ``sheet``) when ``partial``."""
+    parts_total: int | None = None
+    """How many such units the source has when ``partial`` (``None`` if unknown)."""
+
+
+@dataclass(frozen=True)
+class _Partial:
+    unit: str
+    total: int | None
 
 
 def _graph(g: ConversionGraph | None) -> ConversionGraph:
@@ -86,6 +101,25 @@ def _graph(g: ConversionGraph | None) -> ConversionGraph:
         load_builtin_converters()
         return graph
     return g
+
+
+def _single_part(path: list[Converter]) -> str:
+    """Return the unit the first lossy step of ``path`` reduces to one, or ``""``."""
+    return next((c.single_part for c in path if c.single_part), "")
+
+
+def _count_parts(path: Path) -> int | None:
+    """Return the number of structural parts of ``path`` (``None`` if it cannot be read)."""
+    try:
+        doc = anydoc.open(path)
+    except AnyDocError:
+        return None
+    try:
+        return len(doc.parts())
+    except AnyDocError:
+        return None
+    finally:
+        doc.close()
 
 
 def _step_names(path: list[Converter]) -> tuple[str, ...]:
@@ -162,6 +196,7 @@ def conversion_targets(
                 cost=sum(c.cost for c in path),
                 available=available,
                 requires=missing,
+                single_part=_single_part(path),
             )
         )
     targets.sort(key=lambda t: (not t.available, t.cost, t.format))
@@ -225,18 +260,49 @@ def convert_document(
     g = _graph(graph_)
     dst_format = resolve_target(target, graph_=g)
     chain = _plan(src_format, dst_format, g)
-    folder = cache_dir if cache_dir is not None else path.parent / CACHE_DIR_NAME
-    stamp = _stamp(path)
-    ext = target_extension(dst_format)
-    result = folder / f"{_PREFIX}{stamp}-{dst_format}.{ext}"
     name = output_filename(filename or path.name, dst_format)
     media_type = target_media_type(dst_format)
-    steps = _step_names(chain)
+    folder = cache_dir if cache_dir is not None else path.parent / CACHE_DIR_NAME
+    result, cached, partial = _produce(path, src_format, dst_format, folder, _stamp(path), g)
+    return ConvertedFile(
+        result,
+        dst_format,
+        name,
+        media_type,
+        _step_names(chain),
+        cached=cached,
+        partial=partial is not None,
+        part_unit=partial.unit if partial else "",
+        parts_total=partial.total if partial else None,
+    )
+
+
+def _produce(
+    source: Path, src_format: str, dst_format: str, folder: Path, stamp: str, g: ConversionGraph
+) -> tuple[Path, bool, _Partial | None]:
+    """Return the (cached) ``dst_format`` rendition of ``source`` and what it left out.
+
+    A chain is cut before its last single-part step: the input of that step is produced
+    (and cached) first so that its pages/sheets can be counted.
+    """
+    chain = g.find_path(src_format, dst_format)
     if not chain:  # already in the target format: serve the stored file itself
-        return ConvertedFile(path, dst_format, name, media_type, steps, cached=True)
+        return source, True, None
+    start, start_format, partial = source, src_format, None
+    lossy = [i for i, step in enumerate(chain) if step.single_part]
+    if lossy:
+        step = chain[lossy[-1]]
+        if lossy[-1] > 0:
+            start, _, partial = _produce(source, src_format, step.src, folder, stamp, g)
+            start_format = step.src
+        total = _count_parts(start)
+        if partial is None and total != 1:
+            partial = _Partial(step.single_part, total)
+    ext = target_extension(dst_format)
+    result = folder / f"{_PREFIX}{stamp}-{dst_format}.{ext}"
     with _folder_lock(folder):
         if result.is_file():
-            return ConvertedFile(result, dst_format, name, media_type, steps, cached=True)
+            return result, True, partial
         folder.mkdir(parents=True, exist_ok=True)
         for stale in folder.glob(f"{_PREFIX}*"):
             if not stale.name.startswith(f"{_PREFIX}{stamp}-"):
@@ -244,9 +310,9 @@ def convert_document(
                     stale.unlink()
         tmp = folder / f"{_PREFIX}{uuid.uuid4().hex}.tmp.{ext}"
         try:
-            g.convert(path, tmp, src_format, dst_format)
+            g.convert(start, tmp, start_format, dst_format)
             os.replace(tmp, result)
         finally:
             with contextlib.suppress(OSError):
                 tmp.unlink()
-    return ConvertedFile(result, dst_format, name, media_type, steps, cached=False)
+    return result, False, partial

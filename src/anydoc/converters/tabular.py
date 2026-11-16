@@ -391,14 +391,20 @@ def register_tabular(target: ConversionGraph | None = None) -> None:
     """Register XLSX/CSV/TSV/JSON converters on ``target`` (default: global graph)."""
     g = target if target is not None else graph
 
-    def add(src: str, dst: str, fn: Callable[[Path, Path], Any]) -> None:
+    def add(src: str, dst: str, fn: Callable[[Path, Path], Any], single_part: str = "") -> None:
         def func(s: Path, d: Path) -> None:
             fn(s, d)
 
-        g.add(Converter(src, dst, func, name=f"{src}->{dst}"))
+        g.add(Converter(src, dst, func, name=f"{src}->{dst}", single_part=single_part))
 
     for delim_fmt, delim in (("csv", ","), ("tsv", "\t")):
-        add("xlsx", delim_fmt, lambda s, d, dl=delim: xlsx_to_csv(s, d, delimiter=dl))  # type: ignore[misc]
+        # A graph edge yields a single file: the first sheet. Use xlsx_to_csv_files for all.
+        add(
+            "xlsx",
+            delim_fmt,
+            lambda s, d, dl=delim: xlsx_to_csv(s, d, delimiter=dl),  # type: ignore[misc]
+            single_part="sheet",
+        )
         add(delim_fmt, "xlsx", csv_to_xlsx)
         add(delim_fmt, "json", csv_to_json)
         add("json", delim_fmt, lambda s, d, dl=delim: json_to_csv(s, d, delimiter=dl))  # type: ignore[misc]

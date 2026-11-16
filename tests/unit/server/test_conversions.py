@@ -279,3 +279,102 @@ def test_convert_document_builtin_graph(source: Path) -> None:
 def test_folder_lock_is_shared_per_folder(tmp_path: Path) -> None:
     assert conv._folder_lock(tmp_path / "a") is conv._folder_lock(tmp_path / "a" / ".." / "a")
     assert conv._folder_lock(tmp_path / "a") is not conv._folder_lock(tmp_path / "b")
+
+
+# -- partial conversions (single-part targets) ----------------------------------------
+
+
+def test_builtin_single_part_targets() -> None:
+    pdf = {t.format: t.single_part for t in conversion_targets("pdf")}
+    assert set(pdf.values()) == {"page"}
+    xlsx = {t.format: t.single_part for t in conversion_targets("xlsx")}
+    assert xlsx["csv"] == xlsx["tsv"] == "sheet"
+    assert xlsx["json"] == ""  # every sheet is exported
+    assert xlsx["pdf"] == ""
+    assert xlsx["png"] == "page"  # through the PDF rendition
+    assert {t.single_part for t in conversion_targets("csv") if t.format in ("json", "xlsx")} == {
+        ""
+    }
+
+
+def test_convert_document_partial_first_step(source: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    counted: list[Path] = []
+
+    def count(path: Path) -> int | None:
+        counted.append(path)
+        return 3
+
+    monkeypatch.setattr(conv, "_count_parts", count)
+    g = _graph(Converter("csv", "json", Recorder("j"), single_part="sheet"))
+    result = convert_document(source, "csv", "json", graph_=g)
+    assert result.partial
+    assert result.part_unit == "sheet"
+    assert result.parts_total == 3
+    assert counted == [source]
+    again = convert_document(source, "csv", "json", graph_=g)
+    assert again.cached and again.partial and again.parts_total == 3
+
+
+@pytest.mark.parametrize(("total", "partial"), [(1, False), (2, True), (None, True)])
+def test_convert_document_partial_depends_on_count(
+    source: Path, monkeypatch: pytest.MonkeyPatch, total: int | None, partial: bool
+) -> None:
+    monkeypatch.setattr(conv, "_count_parts", lambda path: total)
+    g = _graph(Converter("csv", "json", Recorder("j"), single_part="page"))
+    result = convert_document(source, "csv", "json", graph_=g)
+    assert result.partial is partial
+    assert result.part_unit == ("page" if partial else "")
+    assert result.parts_total == (total if partial else None)
+
+
+def test_convert_document_partial_later_step_counts_intermediate(
+    source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counted: list[Path] = []
+
+    def count(path: Path) -> int | None:
+        counted.append(path)
+        return 4
+
+    monkeypatch.setattr(conv, "_count_parts", count)
+    first, second, third = Recorder("x"), Recorder("p"), Recorder("z")
+    g = _graph(
+        Converter("csv", "xlsx", first, name="one"),
+        Converter("xlsx", "pdf", second, name="two", single_part="page"),
+        Converter("pdf", "png", third, name="three"),
+    )
+    result = convert_document(source, "csv", "png", graph_=g)
+    assert result.steps == ("one", "two", "three")
+    assert result.partial and result.part_unit == "page" and result.parts_total == 4
+    assert result.path.read_bytes() == source.read_bytes() + b"|x|p|z"
+    # The input of the lossy step was cached and is what got counted.
+    (intermediate,) = counted
+    assert intermediate.parent == source.parent / CACHE_DIR_NAME
+    assert intermediate.suffix == ".xlsx"
+    assert len(first.calls) == len(second.calls) == len(third.calls) == 1
+    # A sibling target reuses the cached intermediate.
+    convert_document(source, "csv", "pdf", graph_=g)
+    assert len(first.calls) == 1
+
+
+def test_convert_document_reports_first_partial_step(
+    source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counts = iter([5, 2])  # sheets of the source, then pages of the intermediate
+    monkeypatch.setattr(conv, "_count_parts", lambda path: next(counts))
+    g = _graph(
+        Converter("csv", "pdf", Recorder("a"), single_part="sheet"),
+        Converter("pdf", "png", Recorder("b"), single_part="page"),
+    )
+    result = convert_document(source, "csv", "png", graph_=g)
+    assert result.partial and result.part_unit == "sheet" and result.parts_total == 5
+
+
+def test_count_parts(source: Path, tmp_path: Path) -> None:
+    assert conv._count_parts(source) == 1
+    broken = tmp_path / "broken.pdf"
+    broken.write_bytes(b"%PDF-1.7\nnot really")
+    assert conv._count_parts(broken) is None
+    unknown = tmp_path / "blob.unknownext"
+    unknown.write_bytes(bytes(range(256)) * 4)
+    assert conv._count_parts(unknown) is None

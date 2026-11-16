@@ -141,7 +141,9 @@ def _pdf_to_image(fmt: str) -> Converter:
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(_encode(image, fmt))
 
-    return Converter("pdf", fmt, func, cost=1.0, name=f"pdf->{fmt} (first page)")
+    return Converter(
+        "pdf", fmt, func, cost=1.0, name=f"pdf->{fmt} (first page)", single_part="page"
+    )
 
 
 def _image_to_pdf(fmt: str) -> Converter:

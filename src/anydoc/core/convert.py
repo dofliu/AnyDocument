@@ -33,6 +33,8 @@ class Converter:
     cost: float = 1.0
     requires: tuple[str, ...] = ()
     name: str = ""
+    single_part: str = ""
+    """Unit (``page``, ``sheet``) of which only the first is converted; empty if all are."""
 
     def available(self) -> bool:
         """Return whether every external tool this converter needs is installed."""

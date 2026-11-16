@@ -32,7 +32,12 @@ from anydoc.core.errors import (
     UnsupportedFormatError,
 )
 from anydoc.core.registry import registry
-from anydoc.server.conversions import UnknownTargetError, conversion_targets, convert_document
+from anydoc.server.conversions import (
+    ConvertedFile,
+    UnknownTargetError,
+    conversion_targets,
+    convert_document,
+)
 from anydoc.server.settings import ServerSettings
 from anydoc.server.store import DocumentRecord, SessionNotFoundError, SessionStore
 from anydoc.server.views import (
@@ -198,6 +203,13 @@ class ConversionTargetInfo(BaseModel):
     steps: list[str] = Field(description="Converters applied, in order.")
     available: bool = Field(description="Whether every external tool needed is installed.")
     requires: list[str] = Field(description="Missing external tools (empty when available).")
+    single_part: str | None = Field(
+        default=None,
+        description=(
+            "`page` or `sheet` when only the first page/sheet is converted "
+            "(the rest of a longer document is left out); null when everything is."
+        ),
+    )
     url: str = Field(description="Conversion URL (`GET` downloads, `POST` opens a session).")
 
 
@@ -628,19 +640,27 @@ def create_app(
                 steps=list(t.steps),
                 available=t.available,
                 requires=list(t.requires),
+                single_part=t.single_part or None,
                 url=f"/docs/{record.id}/convert?to={t.format}",
             )
             for t in conversion_targets(record.format)
         ]
         return ConversionList(id=record.id, format=record.format, count=len(items), targets=items)
 
-    def _conversion_headers(steps: tuple[str, ...], fmt: str, cached: bool) -> dict[str, str]:
-        return {
-            "X-Converted-Format": fmt,
-            "X-Conversion-Steps": ", ".join(steps) or "copy",
-            "X-Conversion-Cached": str(cached).lower(),
+    def _conversion_headers(result: ConvertedFile) -> dict[str, str]:
+        headers = {
+            "X-Converted-Format": result.format,
+            "X-Conversion-Steps": ", ".join(result.steps) or "copy",
+            "X-Conversion-Cached": str(result.cached).lower(),
+            "X-Conversion-Partial": str(result.partial).lower(),
             "X-Content-Type-Options": "nosniff",
         }
+        if result.partial:
+            headers["X-Conversion-Part-Unit"] = result.part_unit
+            headers["X-Conversion-Parts-Converted"] = "1"
+            if result.parts_total is not None:
+                headers["X-Conversion-Parts-Total"] = str(result.parts_total)
+        return headers
 
     @app.get(
         "/docs/{doc_id}/convert",
@@ -658,15 +678,17 @@ def create_app(
         """Convert the document and download the result.
 
         The cheapest converter chain is used (see `/conversions`); the result is cached
-        for the session. Formats with several pages or sheets keep only what the target
-        can hold (e.g. PDF → PNG renders the first page, XLSX → CSV the first sheet).
+        for the session. Targets that hold a single page or sheet get only the first one
+        (PDF → image, XLSX → CSV/TSV): the response then carries
+        `X-Conversion-Partial: true` with `X-Conversion-Part-Unit` and
+        `X-Conversion-Parts-Total`, so a successful download is not the whole document.
         """
         result = convert_document(record.path, record.format, target, filename=record.filename)
         return FileResponse(
             result.path,
             media_type=result.media_type,
             filename=result.filename,
-            headers=_conversion_headers(result.steps, result.format, result.cached),
+            headers=_conversion_headers(result),
         )
 
     @app.post(
@@ -688,7 +710,7 @@ def create_app(
         with result.path.open("rb") as handle:
             created = sessions.create(result.filename, handle)
         response.headers["Location"] = f"/docs/{created.id}"
-        response.headers.update(_conversion_headers(result.steps, result.format, result.cached))
+        response.headers.update(_conversion_headers(result))
         return _document_info(created)
 
     @app.delete(
