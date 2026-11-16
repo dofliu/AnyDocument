@@ -2,8 +2,8 @@
 
 The skeleton offers a health check, document upload (size-limited), session storage
 with a TTL, listing, download and deletion, plus the viewing endpoints (document
-information, parts, text and rendered images). Interactive API documentation lives under
-``/api/docs`` because ``/docs`` is the document collection.
+information, parts, text and rendered images) and format conversion. Interactive API
+documentation lives under ``/api/docs`` because ``/docs`` is the document collection.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from anydoc import __version__
+from anydoc.core.convert import ConversionPathError
 from anydoc.core.errors import (
     AnyDocError,
     CorruptFileError,
@@ -31,6 +32,7 @@ from anydoc.core.errors import (
     UnsupportedFormatError,
 )
 from anydoc.core.registry import registry
+from anydoc.server.conversions import UnknownTargetError, conversion_targets, convert_document
 from anydoc.server.settings import ServerSettings
 from anydoc.server.store import DocumentRecord, SessionNotFoundError, SessionStore
 from anydoc.server.views import (
@@ -54,6 +56,8 @@ _MULTIPART_OVERHEAD = 64 * 1024
 _ERROR_STATUS: tuple[tuple[type[AnyDocError], int, str], ...] = (
     (SessionNotFoundError, 404, "not_found"),
     (PartNotFoundError, 404, "part_not_found"),
+    (UnknownTargetError, 400, "unknown_target"),
+    (ConversionPathError, 422, "no_conversion_path"),
     (UnsupportedFormatError, 415, "unsupported_format"),
     (CorruptFileError, 422, "corrupt_file"),
     (ExternalToolMissingError, 501, "external_tool_missing"),
@@ -185,6 +189,27 @@ class RenderList(BaseModel):
     urls: list[str] = Field(description="Render URL of every unit, in order.")
 
 
+class ConversionTargetInfo(BaseModel):
+    """A format the document can be converted to."""
+
+    format: str
+    extension: str
+    media_type: str
+    steps: list[str] = Field(description="Converters applied, in order.")
+    available: bool = Field(description="Whether every external tool needed is installed.")
+    requires: list[str] = Field(description="Missing external tools (empty when available).")
+    url: str = Field(description="Conversion URL (`GET` downloads, `POST` opens a session).")
+
+
+class ConversionList(BaseModel):
+    """The conversion targets of a document, cheapest first."""
+
+    id: str
+    format: str
+    count: int
+    targets: list[ConversionTargetInfo]
+
+
 class ErrorDetail(BaseModel):
     """Machine-readable error code and human-readable message."""
 
@@ -224,6 +249,15 @@ def _get_record(request: Request, doc_id: str) -> DocumentRecord:
 
 
 _RecordDep = Annotated[DocumentRecord, Depends(_get_record)]
+_TargetQuery = Annotated[
+    str,
+    Query(
+        alias="to",
+        min_length=1,
+        max_length=32,
+        description="Target format id or file extension (e.g. `pdf`, `md`, `jpg`).",
+    ),
+]
 
 
 def _error(status_code: int, code: str, message: str) -> JSONResponse:
@@ -574,6 +608,88 @@ def create_app(
             return Response(status_code=304, headers=headers)
         image = render_part(record.path, record.format, part, fmt=output, size=size)
         return Response(image.data, media_type=image.media_type, headers=headers)
+
+    @app.get(
+        "/docs/{doc_id}/conversions",
+        response_model=ConversionList,
+        tags=["conversion"],
+        responses=_errors(404),
+    )
+    def conversions(record: _RecordDep) -> ConversionList:
+        """List the formats the document can be converted to, cheapest first.
+
+        Targets that need a missing external tool are listed with `available: false`.
+        """
+        items = [
+            ConversionTargetInfo(
+                format=t.format,
+                extension=t.extension,
+                media_type=t.media_type,
+                steps=list(t.steps),
+                available=t.available,
+                requires=list(t.requires),
+                url=f"/docs/{record.id}/convert?to={t.format}",
+            )
+            for t in conversion_targets(record.format)
+        ]
+        return ConversionList(id=record.id, format=record.format, count=len(items), targets=items)
+
+    def _conversion_headers(steps: tuple[str, ...], fmt: str, cached: bool) -> dict[str, str]:
+        return {
+            "X-Converted-Format": fmt,
+            "X-Conversion-Steps": ", ".join(steps) or "copy",
+            "X-Conversion-Cached": str(cached).lower(),
+            "X-Content-Type-Options": "nosniff",
+        }
+
+    @app.get(
+        "/docs/{doc_id}/convert",
+        response_class=FileResponse,
+        tags=["conversion"],
+        responses={
+            200: {
+                "content": {"application/octet-stream": {}},
+                "description": "The converted document, as an attachment.",
+            },
+            **_errors(400, 404, 415, 422, 501),
+        },
+    )
+    def convert(record: _RecordDep, target: _TargetQuery) -> FileResponse:
+        """Convert the document and download the result.
+
+        The cheapest converter chain is used (see `/conversions`); the result is cached
+        for the session. Formats with several pages or sheets keep only what the target
+        can hold (e.g. PDF → PNG renders the first page, XLSX → CSV the first sheet).
+        """
+        result = convert_document(record.path, record.format, target, filename=record.filename)
+        return FileResponse(
+            result.path,
+            media_type=result.media_type,
+            filename=result.filename,
+            headers=_conversion_headers(result.steps, result.format, result.cached),
+        )
+
+    @app.post(
+        "/docs/{doc_id}/convert",
+        response_model=DocumentInfo,
+        status_code=201,
+        tags=["conversion"],
+        responses=_errors(400, 404, 413, 415, 422, 501),
+    )
+    def convert_to_session(
+        record: _RecordDep, target: _TargetQuery, response: Response
+    ) -> DocumentInfo:
+        """Convert the document and open the result as a new document session.
+
+        The new session can be viewed, converted or downloaded like an upload; the
+        original session is left unchanged.
+        """
+        result = convert_document(record.path, record.format, target, filename=record.filename)
+        with result.path.open("rb") as handle:
+            created = sessions.create(result.filename, handle)
+        response.headers["Location"] = f"/docs/{created.id}"
+        response.headers.update(_conversion_headers(result.steps, result.format, result.cached))
+        return _document_info(created)
 
     @app.delete(
         "/docs/{doc_id}",

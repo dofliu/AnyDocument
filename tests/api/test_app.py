@@ -365,6 +365,8 @@ def test_openapi_schema(client: TestClient) -> None:
         "/docs/{doc_id}/text",
         "/docs/{doc_id}/render",
         "/docs/{doc_id}/render/{part}",
+        "/docs/{doc_id}/conversions",
+        "/docs/{doc_id}/convert",
     }
     assert set(schema["paths"]["/docs"]) == {"get", "post"}
     assert set(schema["paths"]["/docs/{doc_id}"]) == {"get", "delete"}
