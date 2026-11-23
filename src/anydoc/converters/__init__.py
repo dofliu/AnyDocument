@@ -9,6 +9,12 @@ from anydoc.converters.docx_text import (
     markdown_to_docx,
     register_docx_text,
 )
+from anydoc.converters.image import (
+    RASTER_FORMATS,
+    convert_image,
+    normalize_image_format,
+    register_image,
+)
 from anydoc.converters.mailmerge import (
     load_records,
     merge_to_files,
@@ -39,8 +45,10 @@ from anydoc.converters.thumbnail import THUMBNAIL_FORMATS, make_thumbnail, rende
 __all__ = [
     "IMAGE_FORMATS",
     "OFFICE_PDF_SOURCES",
+    "RASTER_FORMATS",
     "THUMBNAIL_FORMATS",
     "csv_to_csv",
+    "convert_image",
     "csv_to_json",
     "csv_to_xlsx",
     "docx_to_html",
@@ -56,8 +64,10 @@ __all__ = [
     "merge_to_files",
     "merge_to_pdf",
     "merge_to_single",
+    "normalize_image_format",
     "pdf_to_images",
     "register_docx_text",
+    "register_image",
     "register_office_pdf",
     "register_pdf_image",
     "register_tabular",
@@ -79,5 +89,6 @@ def load_builtin_converters() -> None:
     _loaded = True
     register_office_pdf()
     register_pdf_image()
+    register_image()
     register_docx_text()
     register_tabular()

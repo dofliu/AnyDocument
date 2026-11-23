@@ -174,7 +174,9 @@ def test_convert_image_chain(client: TestClient, sample: Sample) -> None:
     response = client.get(f"/docs/{doc_id}/convert", params={"to": "jpg"})
     assert response.status_code == 200, response.text
     assert response.headers["content-type"] == "image/jpeg"
-    assert response.headers["x-conversion-steps"] == "png->pdf (pillow), pdf->jpeg (first page)"
+    # Direct Pillow conversion (T037) instead of the png -> pdf -> jpeg detour.
+    assert response.headers["x-conversion-steps"] == "png->jpeg (pillow)"
+    assert response.headers["x-conversion-partial"] == "false"
     with Image.open(io.BytesIO(response.content)) as im:
         assert im.format == "JPEG"
 
@@ -365,3 +367,59 @@ def test_openapi_lists_conversion_endpoints(client: TestClient) -> None:
     assert {"get", "post"} <= set(convert)
     params = {p["name"]: p for p in convert["get"]["parameters"]}
     assert params["to"]["required"] is True
+
+
+# -- direct image conversion (T037) -----------------------------------------------------
+
+
+def _animated_gif() -> bytes:
+    frames = [Image.new("RGB", (16, 12), c) for c in ("red", "lime", "blue")]
+    buf = io.BytesIO()
+    frames[0].save(
+        buf, format="GIF", save_all=True, append_images=frames[1:], duration=[100, 200, 300]
+    )
+    return buf.getvalue()
+
+
+def test_convert_animated_gif_to_png_is_flagged_partial(client: TestClient) -> None:
+    doc_id = _upload(client, "動畫.gif", _animated_gif())
+    targets = {t["format"]: t for t in client.get(f"/docs/{doc_id}/conversions").json()["targets"]}
+    assert targets["png"]["single_part"] == "frame"
+    assert targets["webp"]["single_part"] is None
+    assert targets["png"]["steps"] == ["gif->png (pillow)"]
+    response = client.get(f"/docs/{doc_id}/convert", params={"to": "png"})
+    assert response.status_code == 200, response.text
+    assert _partial_headers(response) == {
+        "x-conversion-partial": "true",
+        "x-conversion-part-unit": "frame",
+        "x-conversion-parts-converted": "1",
+        "x-conversion-parts-total": "3",
+    }
+
+
+def test_convert_animated_gif_to_webp_keeps_every_frame(client: TestClient) -> None:
+    doc_id = _upload(client, "動畫.gif", _animated_gif())
+    response = client.get(f"/docs/{doc_id}/convert", params={"to": "webp"})
+    assert response.status_code == 200, response.text
+    assert response.headers["x-conversion-steps"] == "gif->webp (pillow)"
+    assert response.headers["x-conversion-partial"] == "false"
+    with Image.open(io.BytesIO(response.content)) as im:
+        assert im.format == "WEBP"
+        assert im.n_frames == 3
+
+
+def test_convert_transparent_png_to_jpeg_on_white(client: TestClient) -> None:
+    image = Image.new("RGBA", (20, 10), (255, 0, 0, 0))
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    doc_id = _upload(client, "透明.png", buf.getvalue())
+    response = client.post(f"/docs/{doc_id}/convert", params={"to": "jpeg"})
+    assert response.status_code == 201, response.text
+    new_id = response.json()["id"]
+    info = client.get(f"/docs/{new_id}").json()
+    assert info["format"] == "jpeg"
+    downloaded = client.get(f"/docs/{new_id}/download")
+    assert downloaded.status_code == 200
+    with Image.open(io.BytesIO(downloaded.content)) as im:
+        assert im.format == "JPEG"
+        assert min(im.convert("RGB").getpixel((10, 5))) > 240  # type: ignore[arg-type]

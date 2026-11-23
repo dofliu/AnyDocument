@@ -134,7 +134,7 @@ Microsoft Office、Acrobat、AutoCAD 各自累積了數十年、數千項功能�
 | TXT / Markdown / JSON / XML / YAML 讀寫 | P0 | ✅ | T011 |
 | 舊版 DOC / XLS / PPT（經 LibreOffice 轉換） | P1 | ✅ | T017 |
 | ODT / ODS / ODP | P1 | 🟨 | T018（讀取完成） |
-| 影像：中繼資料、EXIF、縮放、格式轉換 | P1 | ✅ | T022 |
+| 影像：中繼資料、EXIF、縮放、格式轉換 | P1 | ✅ | T022, T037（轉換圖直接互轉，保留透明度/多影格） |
 | RTF / HTML / EPUB 讀取 | P2 | ✅ | T023 |
 
 ### 5.8 跨格式功能
@@ -142,7 +142,7 @@ Microsoft Office、Acrobat、AutoCAD 各自累積了數十年、數千項功能�
 |------|------|------|------|
 | 格式自動辨識 | P0 | ✅ | T003 |
 | 統一文字擷取 | P0 | ✅ | T030 |
-| 轉換圖 / 任意轉換 | P0 | 🟨 | T031（引擎完成）、T032（Office/ODF→PDF）、T033（PDF↔影像）、T034（DOCX↔Markdown/HTML）、T035（XLSX/CSV/TSV/JSON） |
+| 轉換圖 / 任意轉換 | P0 | 🟨 | T031（引擎完成）、T032（Office/ODF→PDF）、T033（PDF↔影像）、T034（DOCX↔Markdown/HTML）、T035（XLSX/CSV/TSV/JSON）、T037（影像直接互轉） |
 | 縮圖 | P1 | ✅ | T036 |
 | REST API 服務 | P1 | 🟨 | T100（骨架：健康檢查/上傳/工作階段/下載/OpenAPI 完成）、T101（檢視：info/parts/text/render 完成）、T102（轉換：conversions 清單、GET 下載/POST 另開工作階段完成）、T103–T104 |
 | 全文搜尋 | P2 | ⬜ | T090 |
