@@ -332,3 +332,22 @@ def test_concurrent_creates_and_touches(store: SessionStore) -> None:
     assert errors == []
     assert len(set(ids)) == 8
     assert len(store) == 9
+
+
+# -- refresh (T103a) --------------------------------------------------------------------
+
+
+def test_refresh_records_new_size(store: SessionStore, clock: Clock) -> None:
+    record = store.create("a.txt", TEXT)
+    clock.now += 50
+    record.path.write_bytes(TEXT * 3)
+    refreshed = store.refresh(record.id)
+    assert refreshed.size == len(TEXT) * 3
+    assert refreshed.expires == clock.now + store.ttl
+    assert store.get(record.id, touch=False).size == len(TEXT) * 3
+    assert store.refresh(record.id).size == len(TEXT) * 3
+
+
+def test_refresh_missing_session(store: SessionStore) -> None:
+    with pytest.raises(SessionNotFoundError):
+        store.refresh("0" * 32)

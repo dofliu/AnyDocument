@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -38,6 +40,17 @@ from anydoc.server.conversions import (
     conversion_targets,
     convert_document,
 )
+from anydoc.server.edits import (
+    MAX_OPERATIONS,
+    DocumentEditor,
+    EditHistory,
+    EditResult,
+    HistoryEntry,
+    InvalidOperationError,
+    NothingToRedoError,
+    NothingToUndoError,
+    operation_specs,
+)
 from anydoc.server.settings import ServerSettings
 from anydoc.server.store import DocumentRecord, SessionNotFoundError, SessionStore
 from anydoc.server.views import (
@@ -62,6 +75,9 @@ _ERROR_STATUS: tuple[tuple[type[AnyDocError], int, str], ...] = (
     (SessionNotFoundError, 404, "not_found"),
     (PartNotFoundError, 404, "part_not_found"),
     (UnknownTargetError, 400, "unknown_target"),
+    (InvalidOperationError, 400, "invalid_operation"),
+    (NothingToUndoError, 409, "nothing_to_undo"),
+    (NothingToRedoError, 409, "nothing_to_redo"),
     (ConversionPathError, 422, "no_conversion_path"),
     (UnsupportedFormatError, 415, "unsupported_format"),
     (CorruptFileError, 422, "corrupt_file"),
@@ -73,6 +89,7 @@ _HTTP_CODES = {
     400: "bad_request",
     404: "not_found",
     405: "method_not_allowed",
+    409: "conflict",
     413: "too_large",
     415: "unsupported_format",
     422: "validation_error",
@@ -222,6 +239,69 @@ class ConversionList(BaseModel):
     targets: list[ConversionTargetInfo]
 
 
+class OperationInfo(BaseModel):
+    """An edit operation the document's format supports."""
+
+    op: str
+    description: str
+    params: dict[str, Any] = Field(description="JSON schema of the operation parameters.")
+
+
+class OperationList(BaseModel):
+    """The edit operations available for a document."""
+
+    id: str
+    format: str
+    editable: bool
+    count: int
+    operations: list[OperationInfo]
+
+
+class EditOperation(BaseModel):
+    """One edit step: an operation name and its parameters."""
+
+    op: str = Field(min_length=1, max_length=64, examples=["rotate_pages"])
+    params: dict[str, Any] = Field(default_factory=dict, examples=[{"angle": 90, "pages": [0]}])
+
+
+class EditRequest(BaseModel):
+    """Operations applied in order as one undoable step (all or nothing)."""
+
+    operations: list[EditOperation] = Field(min_length=1, max_length=MAX_OPERATIONS)
+
+
+class VersionInfo(BaseModel):
+    """A version reachable with undo or redo."""
+
+    version: int
+    operations: list[str] = Field(description="Operations between this and the next version.")
+    time: str = Field(description="When the snapshot was taken (ISO 8601, UTC).")
+    size: int
+
+
+class HistoryInfo(BaseModel):
+    """The edit history of a document."""
+
+    id: str
+    version: int = Field(description="Current version (0 = as uploaded).")
+    can_undo: bool
+    can_redo: bool
+    undo: list[VersionInfo] = Field(description="Earlier versions, most recent last.")
+    redo: list[VersionInfo] = Field(description="Undone versions, next redo last.")
+
+
+class EditResponse(BaseModel):
+    """The document after an edit, undo or redo."""
+
+    id: str
+    version: int
+    size: int
+    operations: list[str] = Field(description="Operations applied (or reverted).")
+    can_undo: bool
+    can_redo: bool
+    download_url: str
+
+
 class ErrorDetail(BaseModel):
     """Machine-readable error code and human-readable message."""
 
@@ -278,6 +358,27 @@ def _error(status_code: int, code: str, message: str) -> JSONResponse:
 
 def _document_info(record: DocumentRecord) -> DocumentInfo:
     return DocumentInfo(**record.to_dict(), download_url=f"/docs/{record.id}/download")
+
+
+def _version_info(entry: HistoryEntry) -> VersionInfo:
+    stamp = datetime.fromtimestamp(entry.time, UTC).isoformat().replace("+00:00", "Z")
+    return VersionInfo(
+        version=entry.version,
+        operations=list(entry.operations),
+        time=stamp,
+        size=entry.size,
+    )
+
+
+def _history_info(doc_id: str, history: EditHistory) -> HistoryInfo:
+    return HistoryInfo(
+        id=doc_id,
+        version=history.version,
+        can_undo=history.can_undo,
+        can_redo=history.can_redo,
+        undo=[_version_info(e) for e in history.undo],
+        redo=[_version_info(e) for e in history.redo],
+    )
 
 
 def _errors(*codes: int) -> dict[int | str, dict[str, Any]]:
@@ -712,6 +813,101 @@ def create_app(
         response.headers["Location"] = f"/docs/{created.id}"
         response.headers.update(_conversion_headers(result))
         return _document_info(created)
+
+    def _editor(record: DocumentRecord) -> DocumentEditor:
+        return DocumentEditor(
+            record.path,
+            record.format,
+            max_history=cfg.max_history,
+            max_bytes=sessions.max_bytes,
+        )
+
+    def _edit_response(record: DocumentRecord, result: EditResult) -> EditResponse:
+        updated = sessions.refresh(record.id)
+        return EditResponse(
+            id=record.id,
+            version=result.version,
+            size=updated.size,
+            operations=list(result.operations),
+            can_undo=result.history.can_undo,
+            can_redo=result.history.can_redo,
+            download_url=f"/docs/{record.id}/download",
+        )
+
+    def _resolve(other: str) -> tuple[Path, str]:
+        found = sessions.get(other)
+        return found.path, found.format
+
+    @app.get(
+        "/docs/{doc_id}/operations",
+        response_model=OperationList,
+        tags=["editing"],
+        responses=_errors(404),
+    )
+    def operations(record: _RecordDep) -> OperationList:
+        """List the edit operations of the document's format with their parameter schemas.
+
+        Formats that cannot be edited yet return `editable: false` and no operations.
+        """
+        items = [
+            OperationInfo(op=spec.name, description=spec.description, params=spec.schema())
+            for spec in operation_specs(record.format)
+        ]
+        return OperationList(
+            id=record.id,
+            format=record.format,
+            editable=bool(items),
+            count=len(items),
+            operations=items,
+        )
+
+    @app.post(
+        "/docs/{doc_id}/edit",
+        response_model=EditResponse,
+        tags=["editing"],
+        responses=_errors(400, 404, 413, 422),
+    )
+    def edit(record: _RecordDep, body: EditRequest) -> EditResponse:
+        """Apply edit operations in order as one undoable step.
+
+        Every operation is validated first; if any fails, the document is left
+        unchanged (all or nothing). The previous version is kept for `/undo`.
+        See `/operations` for the operations and parameters of the document's format.
+        """
+        result = _editor(record).apply(
+            [op.model_dump() for op in body.operations], resolve=_resolve
+        )
+        return _edit_response(record, result)
+
+    @app.get(
+        "/docs/{doc_id}/history",
+        response_model=HistoryInfo,
+        tags=["editing"],
+        responses=_errors(404),
+    )
+    def history(record: _RecordDep) -> HistoryInfo:
+        """Return the current version and the versions reachable with undo and redo."""
+        return _history_info(record.id, _editor(record).history())
+
+    @app.post(
+        "/docs/{doc_id}/undo",
+        response_model=EditResponse,
+        tags=["editing"],
+        responses=_errors(404, 409),
+    )
+    def undo(record: _RecordDep) -> EditResponse:
+        """Revert the last edit step (409 when there is nothing to undo)."""
+        return _edit_response(record, _editor(record).undo())
+
+    @app.post(
+        "/docs/{doc_id}/redo",
+        response_model=EditResponse,
+        tags=["editing"],
+        responses=_errors(404, 409),
+    )
+    def redo(record: _RecordDep) -> EditResponse:
+        """Re-apply the last undone step (409 when nothing was undone since the last edit)."""
+        return _edit_response(record, _editor(record).redo())
 
     @app.delete(
         "/docs/{doc_id}",

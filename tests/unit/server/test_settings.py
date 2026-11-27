@@ -8,6 +8,7 @@ import pytest
 
 from anydoc.server.settings import (
     DEFAULT_CLEANUP_INTERVAL,
+    DEFAULT_MAX_HISTORY,
     DEFAULT_MAX_UPLOAD_BYTES,
     DEFAULT_SESSION_TTL,
     ServerSettings,
@@ -65,3 +66,12 @@ def test_from_env_uses_process_environment(monkeypatch: pytest.MonkeyPatch) -> N
 def test_from_env_invalid(name: str, value: str) -> None:
     with pytest.raises(ValueError):
         ServerSettings.from_env({name: value})
+
+
+def test_max_history_default_and_env() -> None:
+    assert ServerSettings().max_history == DEFAULT_MAX_HISTORY == 20
+    assert ServerSettings.from_env({"ANYDOC_MAX_HISTORY": "5"}).max_history == 5
+    with pytest.raises(ValueError):
+        ServerSettings.from_env({"ANYDOC_MAX_HISTORY": "0"})
+    with pytest.raises(ValueError):
+        ServerSettings(max_history=0)

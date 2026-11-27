@@ -1,0 +1,291 @@
+"""API tests for the editing endpoints (T103a): /operations, /edit, /history, /undo, /redo."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+from pypdf import PdfReader
+
+from anydoc.server import ServerSettings, SessionStore, create_app
+from tests.fixtures.generate import make_pdf
+
+MISSING = "0" * 32
+
+
+def _upload(client: TestClient, name: str, data: bytes) -> str:
+    response = client.post("/docs", files={"file": (name, data)})
+    assert response.status_code == 201, response.text
+    doc_id: str = response.json()["id"]
+    return doc_id
+
+
+def _code(response: Any) -> str:
+    body = response.json()
+    assert set(body) == {"error"}
+    assert body["error"]["message"]
+    code: str = body["error"]["code"]
+    return code
+
+
+def _edit(client: TestClient, doc_id: str, *ops: dict[str, Any]) -> Any:
+    return client.post(f"/docs/{doc_id}/edit", json={"operations": list(ops)})
+
+
+def _op(name: str, **params: Any) -> dict[str, Any]:
+    return {"op": name, "params": params}
+
+
+def _pdf(client: TestClient, doc_id: str) -> PdfReader:
+    response = client.get(f"/docs/{doc_id}/download")
+    assert response.status_code == 200
+    return PdfReader(io.BytesIO(response.content))
+
+
+# -- /operations ------------------------------------------------------------------------
+
+
+def test_operations_pdf(client: TestClient) -> None:
+    doc_id = _upload(client, "a.pdf", make_pdf())
+    response = client.get(f"/docs/{doc_id}/operations")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["id"] == doc_id and body["format"] == "pdf"
+    assert body["editable"] is True
+    assert body["count"] == len(body["operations"]) > 10
+    ops = {item["op"]: item for item in body["operations"]}
+    rotate = ops["rotate_pages"]
+    assert rotate["description"]
+    assert "angle" in rotate["params"]["properties"]
+    assert rotate["params"]["required"] == ["angle"]
+
+
+def test_operations_not_editable_format(client: TestClient) -> None:
+    doc_id = _upload(client, "a.csv", b"a,b\n1,2\n")
+    body = client.get(f"/docs/{doc_id}/operations").json()
+    assert body == {"id": doc_id, "format": "csv", "editable": False, "count": 0, "operations": []}
+
+
+def test_operations_missing_document(client: TestClient) -> None:
+    response = client.get(f"/docs/{MISSING}/operations")
+    assert response.status_code == 404
+    assert _code(response) == "not_found"
+
+
+# -- /edit ------------------------------------------------------------------------------
+
+
+def test_edit_applies_and_updates_session(client: TestClient) -> None:
+    doc_id = _upload(client, "報告.pdf", make_pdf())
+    size_before = client.get(f"/docs/{doc_id}").json()["size"]
+    response = _edit(
+        client,
+        doc_id,
+        _op("insert_blank_page", index=2),
+        _op("rotate_pages", angle=90, pages=[0]),
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["id"] == doc_id
+    assert body["version"] == 1
+    assert body["operations"] == ["insert_blank_page", "rotate_pages"]
+    assert body["can_undo"] is True and body["can_redo"] is False
+    assert body["download_url"] == f"/docs/{doc_id}/download"
+
+    info = client.get(f"/docs/{doc_id}").json()
+    assert info["size"] == body["size"] != size_before
+    assert info["filename"] == "報告.pdf"
+    reader = _pdf(client, doc_id)
+    assert len(reader.pages) == 3
+    assert int(reader.pages[0].get("/Rotate", 0)) == 90
+    assert client.get(f"/docs/{doc_id}/parts").json()["count"] == 3
+
+
+def test_edit_invalid_operation_400(client: TestClient) -> None:
+    doc_id = _upload(client, "a.pdf", make_pdf())
+    before = client.get(f"/docs/{doc_id}/download").content
+    for ops in (
+        [_op("rotate_pages", angle=45)],
+        [_op("delete_pages", pages=[5])],
+        [_op("explode")],
+        [_op("add_text_watermark", text="x", font_path="/etc/passwd")],
+        [_op("rotate_pages", angle=90), _op("delete_pages", pages=[9])],
+    ):
+        response = _edit(client, doc_id, *ops)
+        assert response.status_code == 400, response.text
+        assert _code(response) == "invalid_operation"
+    assert client.get(f"/docs/{doc_id}/download").content == before
+    assert client.get(f"/docs/{doc_id}/history").json()["version"] == 0
+
+
+def test_edit_request_validation_422(client: TestClient) -> None:
+    doc_id = _upload(client, "a.pdf", make_pdf())
+    for payload in ({}, {"operations": []}, {"operations": [{"params": {}}]}, [1]):
+        response = client.post(f"/docs/{doc_id}/edit", json=payload)
+        assert response.status_code == 422, payload
+        assert _code(response) == "validation_error"
+
+
+def test_edit_unsupported_format_400(client: TestClient) -> None:
+    doc_id = _upload(client, "a.csv", b"a,b\n1,2\n")
+    response = _edit(client, doc_id, _op("rotate_pages", angle=90))
+    assert response.status_code == 400
+    assert _code(response) == "operation_not_supported"
+
+
+def test_edit_missing_document_404(client: TestClient) -> None:
+    response = _edit(client, MISSING, _op("rotate_pages", angle=90))
+    assert response.status_code == 404
+    assert _code(response) == "not_found"
+
+
+def test_edit_merge_other_sessions(client: TestClient) -> None:
+    first = _upload(client, "a.pdf", make_pdf())
+    second = _upload(client, "b.pdf", make_pdf())
+    table = _upload(client, "c.csv", b"a\n1\n")
+    response = _edit(client, first, _op("merge", documents=[second]))
+    assert response.status_code == 200, response.text
+    assert len(_pdf(client, first).pages) == 4
+    assert len(_pdf(client, second).pages) == 2
+
+    response = _edit(client, first, _op("merge", documents=[MISSING]))
+    assert response.status_code == 404
+    response = _edit(client, first, _op("merge", documents=[table]))
+    assert response.status_code == 400
+    assert _code(response) == "invalid_operation"
+
+
+def test_edit_result_size_limit_413(tmp_path: Path) -> None:
+    data = make_pdf()
+    store = SessionStore(tmp_path / "s", max_bytes=len(data) + 100)
+    settings = ServerSettings(max_upload_bytes=len(data) + 100, cleanup_interval=0)
+    with TestClient(create_app(settings, store=store)) as client:
+        doc_id = _upload(client, "a.pdf", data)
+        response = _edit(client, doc_id, _op("merge", documents=[doc_id]))
+        assert response.status_code == 413
+        assert _code(response) == "too_large"
+        assert client.get(f"/docs/{doc_id}/download").content == data
+    store.close()
+
+
+# -- /history, /undo, /redo -------------------------------------------------------------
+
+
+def test_history_undo_redo(client: TestClient) -> None:
+    doc_id = _upload(client, "a.pdf", make_pdf())
+    original = client.get(f"/docs/{doc_id}/download").content
+    history = client.get(f"/docs/{doc_id}/history").json()
+    assert history == {
+        "id": doc_id,
+        "version": 0,
+        "can_undo": False,
+        "can_redo": False,
+        "undo": [],
+        "redo": [],
+    }
+    response = client.post(f"/docs/{doc_id}/undo")
+    assert response.status_code == 409
+    assert _code(response) == "nothing_to_undo"
+    response = client.post(f"/docs/{doc_id}/redo")
+    assert response.status_code == 409
+    assert _code(response) == "nothing_to_redo"
+
+    assert _edit(client, doc_id, _op("delete_pages", pages=[1])).status_code == 200
+    edited = client.get(f"/docs/{doc_id}/download").content
+    history = client.get(f"/docs/{doc_id}/history").json()
+    assert history["version"] == 1 and history["can_undo"] is True
+    assert history["undo"][0]["version"] == 0
+    assert history["undo"][0]["operations"] == ["delete_pages"]
+    assert history["undo"][0]["size"] == len(original)
+    assert history["undo"][0]["time"].endswith("Z")
+
+    response = client.post(f"/docs/{doc_id}/undo")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["version"] == 0
+    assert body["operations"] == ["delete_pages"]
+    assert body["can_undo"] is False and body["can_redo"] is True
+    assert body["size"] == len(original)
+    assert client.get(f"/docs/{doc_id}/download").content == original
+    assert client.get(f"/docs/{doc_id}").json()["size"] == len(original)
+
+    response = client.post(f"/docs/{doc_id}/redo")
+    assert response.status_code == 200
+    assert response.json()["version"] == 1
+    assert client.get(f"/docs/{doc_id}/download").content == edited
+    assert client.get(f"/docs/{doc_id}/parts").json()["count"] == 1
+
+
+def test_history_missing_document(client: TestClient) -> None:
+    for method, url in (
+        ("get", "history"),
+        ("post", "undo"),
+        ("post", "redo"),
+    ):
+        response = client.request(method.upper(), f"/docs/{MISSING}/{url}")
+        assert response.status_code == 404
+        assert _code(response) == "not_found"
+
+
+def test_max_history_setting(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "s")
+    settings = ServerSettings(cleanup_interval=0, max_history=2)
+    with TestClient(create_app(settings, store=store)) as client:
+        doc_id = _upload(client, "a.pdf", make_pdf())
+        for _ in range(3):
+            assert _edit(client, doc_id, _op("rotate_pages", angle=90)).status_code == 200
+        history = client.get(f"/docs/{doc_id}/history").json()
+        assert [e["version"] for e in history["undo"]] == [1, 2]
+    store.close()
+
+
+def test_session_delete_removes_versions(client: TestClient, store: SessionStore) -> None:
+    doc_id = _upload(client, "a.pdf", make_pdf())
+    _edit(client, doc_id, _op("rotate_pages", angle=90))
+    folder = store.root / doc_id
+    assert (folder / ".versions").is_dir()
+    assert client.delete(f"/docs/{doc_id}").status_code == 204
+    assert not folder.exists()
+
+
+def test_versions_not_listed_as_documents(client: TestClient) -> None:
+    doc_id = _upload(client, "a.pdf", make_pdf())
+    _edit(client, doc_id, _op("rotate_pages", angle=90))
+    assert [d["id"] for d in client.get("/docs").json()] == [doc_id]
+
+
+# -- caches follow edits ----------------------------------------------------------------
+
+
+def test_render_and_conversion_follow_edits(client: TestClient) -> None:
+    doc_id = _upload(client, "a.pdf", make_pdf())
+    first = client.get(f"/docs/{doc_id}/render/1?size=64")
+    assert first.status_code == 200
+    etag = first.headers["etag"]
+    png_before = client.get(f"/docs/{doc_id}/convert?to=png")
+    assert png_before.status_code == 200, png_before.text
+    assert client.get(f"/docs/{doc_id}/convert?to=png").headers["x-conversion-cached"] == "true"
+
+    assert _edit(client, doc_id, _op("delete_pages", pages=[0])).status_code == 200
+    assert client.get(f"/docs/{doc_id}/render/1?size=64").status_code == 404
+    again = client.get(f"/docs/{doc_id}/render/0?size=64", headers={"If-None-Match": etag})
+    assert again.status_code == 200
+    png_after = client.get(f"/docs/{doc_id}/convert?to=png")
+    assert png_after.headers["x-conversion-cached"] == "false"
+    assert png_after.headers["x-conversion-partial"] == "false"
+    assert png_after.content != png_before.content
+
+    assert client.post(f"/docs/{doc_id}/undo").status_code == 200
+    png_undone = client.get(f"/docs/{doc_id}/convert?to=png")
+    assert png_undone.headers["x-conversion-cached"] == "false"
+    assert png_undone.headers["x-conversion-parts-total"] == "2"
+    assert png_undone.content == png_before.content
+    assert client.get(f"/docs/{doc_id}/render/1?size=64").status_code == 200
+
+
+def test_openapi_lists_editing_endpoints(client: TestClient) -> None:
+    paths = client.get("/openapi.json").json()["paths"]
+    for path in ("operations", "edit", "history", "undo", "redo"):
+        assert f"/docs/{{doc_id}}/{path}" in paths

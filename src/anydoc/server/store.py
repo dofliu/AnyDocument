@@ -237,6 +237,20 @@ class SessionStore:
                 self._write_meta(record)
             return record
 
+    def refresh(self, doc_id: str) -> DocumentRecord:
+        """Record the current size of a document file changed in place; renew its expiry.
+
+        Raises:
+            SessionNotFoundError: if the session does not exist (or has expired).
+        """
+        with self._lock:
+            record = self.get(doc_id)
+            size = record.path.stat().st_size
+            if size != record.size:
+                record = replace(record, size=size)
+                self._write_meta(record)
+            return record
+
     def all(self) -> list[DocumentRecord]:
         """Return all live sessions, oldest first, without renewing them."""
         self._check_open()

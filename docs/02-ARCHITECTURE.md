@@ -143,3 +143,9 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
 - 檢視端點（`anydoc.server.views`，可脫離框架單獨使用）：`/docs/{id}/info`、`/parts`、`/text`（`offset`/`limit` 字元視窗、`format=plain`）、
   `/render`（可渲染單位清單）與 `/render/{part}`（`format=png|jpeg|webp|svg`、`size` 16–4096，含 ETag/304）。Office/ODF/RTF 經 LibreOffice
   轉 PDF 後渲染，PDF 快取於工作階段目錄 `.cache/`（以檔案 mtime+size 為鍵）。上傳的 SVG 原樣回傳但加上 CSP `sandbox` 與 `nosniff`。
+- 編輯端點（`anydoc.server.edits`，可脫離框架單獨使用）：`GET /docs/{id}/operations`（該格式可用操作與參數 JSON Schema）、
+  `POST /docs/{id}/edit`（body `{"operations": [{"op": "rotate_pages", "params": {...}}]}`，最多 100 個，依序套用為一個可復原步驟，
+  任一失敗則文件不變；參數以 pydantic 白名單模型驗證（`extra="forbid"`），不開放 `font_path`、`password` 等伺服器端選項）、
+  `GET /history`、`POST /undo`、`POST /redo`（無可復原/重做時 409）。套用前將現行檔複製為工作階段 `.versions/v<n>.snap`，
+  `history.json` 記錄 undo/redo 堆疊（版本號不重複使用、新編輯清除 redo、保留 `ANYDOC_MAX_HISTORY` 步，預設 20）。
+  結果寫入暫存檔後以 `os.replace` 原子替換並保證 mtime 改變，使渲染/轉換快取與 ETag 失效；編輯結果亦受單檔大小上限約束（413）。

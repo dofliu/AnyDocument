@@ -10,11 +10,13 @@ from pathlib import Path
 DEFAULT_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 DEFAULT_SESSION_TTL = 3600.0
 DEFAULT_CLEANUP_INTERVAL = 60.0
+DEFAULT_MAX_HISTORY = 20
 
 ENV_STORAGE_DIR = "ANYDOC_STORAGE_DIR"
 ENV_MAX_UPLOAD_MB = "ANYDOC_MAX_UPLOAD_MB"
 ENV_SESSION_TTL = "ANYDOC_SESSION_TTL"
 ENV_CLEANUP_INTERVAL = "ANYDOC_CLEANUP_INTERVAL"
+ENV_MAX_HISTORY = "ANYDOC_MAX_HISTORY"
 
 
 @dataclass(frozen=True)
@@ -29,12 +31,14 @@ class ServerSettings:
         cleanup_interval: Seconds between background sweeps of expired sessions;
             ``0`` disables the background task (expired sessions are still
             removed lazily when they are accessed or listed).
+        max_history: Undo steps kept per document (version snapshots).
     """
 
     storage_dir: Path | None = None
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
     session_ttl: float = DEFAULT_SESSION_TTL
     cleanup_interval: float = DEFAULT_CLEANUP_INTERVAL
+    max_history: int = DEFAULT_MAX_HISTORY
 
     def __post_init__(self) -> None:
         if self.max_upload_bytes <= 0:
@@ -43,13 +47,16 @@ class ServerSettings:
             raise ValueError("session_ttl must be positive")
         if self.cleanup_interval < 0:
             raise ValueError("cleanup_interval must not be negative")
+        if self.max_history < 1:
+            raise ValueError("max_history must be at least 1")
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> ServerSettings:
         """Build settings from ``ANYDOC_*`` environment variables.
 
         ``ANYDOC_STORAGE_DIR`` (path), ``ANYDOC_MAX_UPLOAD_MB`` (megabytes, may be
-        fractional), ``ANYDOC_SESSION_TTL`` and ``ANYDOC_CLEANUP_INTERVAL`` (seconds).
+        fractional), ``ANYDOC_SESSION_TTL`` and ``ANYDOC_CLEANUP_INTERVAL`` (seconds),
+        ``ANYDOC_MAX_HISTORY`` (undo steps).
         Unset or blank variables keep the defaults.
 
         Raises:
@@ -70,6 +77,7 @@ class ServerSettings:
         max_mb = number(ENV_MAX_UPLOAD_MB)
         ttl = number(ENV_SESSION_TTL)
         interval = number(ENV_CLEANUP_INTERVAL)
+        history = number(ENV_MAX_HISTORY)
         return cls(
             storage_dir=Path(storage) if storage else None,
             max_upload_bytes=(
@@ -77,4 +85,5 @@ class ServerSettings:
             ),
             session_ttl=DEFAULT_SESSION_TTL if ttl is None else ttl,
             cleanup_interval=DEFAULT_CLEANUP_INTERVAL if interval is None else interval,
+            max_history=DEFAULT_MAX_HISTORY if history is None else int(history),
         )
