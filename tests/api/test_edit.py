@@ -289,3 +289,69 @@ def test_openapi_lists_editing_endpoints(client: TestClient) -> None:
     paths = client.get("/openapi.json").json()["paths"]
     for path in ("operations", "edit", "history", "undo", "redo"):
         assert f"/docs/{{doc_id}}/{path}" in paths
+
+
+# -- DOCX (T103b) -----------------------------------------------------------------------
+
+
+def _docx_texts(client: TestClient, doc_id: str) -> list[str]:
+    from docx import Document as load_docx
+
+    response = client.get(f"/docs/{doc_id}/download")
+    assert response.status_code == 200
+    return [p.text for p in load_docx(io.BytesIO(response.content)).paragraphs]
+
+
+def test_operations_docx(client: TestClient) -> None:
+    from tests.fixtures.generate import make_docx
+
+    doc_id = _upload(client, "a.docx", make_docx())
+    body = client.get(f"/docs/{doc_id}/operations").json()
+    assert body["format"] == "docx" and body["editable"] is True
+    ops = {item["op"]: item for item in body["operations"]}
+    assert {"replace_text", "add_table", "accept_revisions", "add_comment"} <= set(ops)
+    assert ops["replace_text"]["params"]["required"] == ["find"]
+
+
+def test_edit_docx_undo_redo_and_text_view(client: TestClient) -> None:
+    from tests.fixtures.generate import BODY, make_docx
+
+    doc_id = _upload(client, "a.docx", make_docx())
+    response = _edit(
+        client,
+        doc_id,
+        _op("replace_text", find="測試", replace="範例"),
+        _op("add_heading", text="附錄", level=1),
+        _op("add_paragraph", text="新增內容"),
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["version"] == 1
+    assert body["operations"] == ["replace_text", "add_heading", "add_paragraph"]
+    texts = _docx_texts(client, doc_id)
+    assert texts[-2:] == ["附錄", "新增內容"]
+    assert BODY.replace("測試", "範例") in texts
+    text = client.get(f"/docs/{doc_id}/text", params={"format": "plain"})
+    assert "新增內容" in text.text
+
+    assert client.post(f"/docs/{doc_id}/undo").status_code == 200
+    assert "新增內容" not in _docx_texts(client, doc_id)
+    assert client.post(f"/docs/{doc_id}/redo").status_code == 200
+    assert _docx_texts(client, doc_id)[-1] == "新增內容"
+
+
+def test_edit_docx_invalid_400_keeps_document(client: TestClient) -> None:
+    from tests.fixtures.generate import make_docx
+
+    doc_id = _upload(client, "a.docx", make_docx())
+    before = client.get(f"/docs/{doc_id}/download").content
+    for ops in (
+        [_op("set_cell", table=9, row=0, col=0, text="x")],
+        [_op("add_heading", text="x", level=12)],
+        [_op("rotate_pages", angle=90)],
+    ):
+        response = _edit(client, doc_id, *ops)
+        assert response.status_code == 400, response.text
+        assert _code(response) == "invalid_operation"
+    assert client.get(f"/docs/{doc_id}/download").content == before
+    assert client.get(f"/docs/{doc_id}/history").json()["version"] == 0

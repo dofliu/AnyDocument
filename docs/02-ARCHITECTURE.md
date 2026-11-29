@@ -149,3 +149,5 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   `GET /history`、`POST /undo`、`POST /redo`（無可復原/重做時 409）。套用前將現行檔複製為工作階段 `.versions/v<n>.snap`，
   `history.json` 記錄 undo/redo 堆疊（版本號不重複使用、新編輯清除 redo、保留 `ANYDOC_MAX_HISTORY` 步，預設 20）。
   結果寫入暫存檔後以 `os.replace` 原子替換並保證 mtime 改變，使渲染/轉換快取與 ETag 失效；編輯結果亦受單檔大小上限約束（413）。
+  可編輯格式：PDF（18 種操作）、DOCX（34 種：段落/標題/清單/分頁、尋找取代、表格、頁面設定/頁首頁尾/頁碼、目錄、
+  追蹤修訂接受/拒絕、註解、文件屬性；越界索引一律回 `invalid_operation`；需伺服器端檔案來源的 `add_image` 不開放）。

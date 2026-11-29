@@ -2,7 +2,8 @@
 
 An edit request is a list of operations such as
 ``{"op": "rotate_pages", "params": {"angle": 90, "pages": [0]}}``. Each operation maps
-onto a format-specific editing method (``PdfDocument.rotate_pages`` here); its
+onto a format-specific editing method (``PdfDocument.rotate_pages``,
+``DocxDocument.replace_text``…); its
 parameters are validated against an allow-list model before anything is touched, so
 API clients can never reach options such as local font paths or passwords.
 
@@ -210,6 +211,217 @@ class _FillForm(_Params):
     flatten: bool = False
 
 
+# -- DOCX parameter models --------------------------------------------------------------
+
+_Alignment = Literal["left", "center", "right", "justify"]
+_CellValue = str | int | float | bool | None
+_Unit = Literal["mm", "pt", "in"]
+
+
+class _RunFormat(_Params):
+    bold: bool | None = None
+    italic: bool | None = None
+    underline: bool | None = None
+    strike: bool | None = None
+    font: str | None = Field(default=None, min_length=1, max_length=100)
+    size: float | None = Field(default=None, gt=0, le=1638)
+    color: str | None = Field(default=None, description="`RRGGBB` or `#RRGGBB`.")
+
+
+class _DocxAddParagraph(_RunFormat):
+    text: str = ""
+    style: str | None = Field(default=None, max_length=200)
+    alignment: _Alignment | None = None
+
+
+class _DocxAddHeading(_Params):
+    text: str
+    level: int = Field(default=1, ge=0, le=9, description="0 = Title, 1-9 = Heading n.")
+
+
+class _DocxAddList(_Params):
+    items: list[str] = Field(min_length=1, max_length=1000)
+    ordered: bool = False
+    level: int = Field(default=0, ge=0, le=2)
+
+
+class _DocxParagraphIndex(_Params):
+    index: int = Field(description="0-based body paragraph (negative counts from the end).")
+
+
+class _DocxInsertParagraph(_DocxParagraphIndex):
+    text: str = ""
+    style: str | None = Field(default=None, max_length=200)
+
+
+class _DocxSetParagraphText(_RunFormat):
+    index: int = Field(description="0-based body paragraph (negative counts from the end).")
+    text: str
+
+
+class _DocxReplaceText(_Params):
+    find: str = Field(min_length=1, max_length=1000)
+    replace: str = ""
+    regex: bool = False
+    ignore_case: bool = False
+    whole_word: bool = False
+    count: int = Field(default=0, ge=0, description="Maximum replacements; 0 = all.")
+    body: bool = True
+    headers_footers: bool = True
+
+
+class _DocxAddTable(_Params):
+    rows: list[list[_CellValue]] | None = Field(default=None, max_length=1000)
+    n_rows: int | None = Field(default=None, ge=1, le=1000)
+    n_cols: int | None = Field(default=None, ge=1, le=63)
+    header: bool = False
+    style: str | None = Field(default="Table Grid", max_length=200)
+    alignment: Literal["left", "center", "right"] | None = None
+
+
+class _DocxCell(_Params):
+    table: int = Field(ge=0)
+    row: int = Field(ge=0)
+    col: int = Field(ge=0)
+
+
+class _DocxSetCell(_RunFormat):
+    table: int = Field(ge=0)
+    row: int = Field(ge=0)
+    col: int = Field(ge=0)
+    text: str
+
+
+class _DocxMergeCells(_Params):
+    table: int = Field(ge=0)
+    top: int = Field(ge=0)
+    left: int = Field(ge=0)
+    bottom: int = Field(ge=0)
+    right: int = Field(ge=0)
+
+
+class _DocxTableBorders(_Params):
+    table: int = Field(ge=0)
+    style: str = Field(default="single", max_length=50)
+    size: float = Field(default=0.5, ge=0, le=12, description="Line width in points.")
+    color: str = "000000"
+    edges: list[Literal["top", "left", "bottom", "right", "insideH", "insideV"]] | None = None
+
+
+class _DocxShadeCell(_DocxCell):
+    color: str
+
+
+class _DocxAddTableRow(_Params):
+    table: int = Field(ge=0)
+    values: list[_CellValue] | None = Field(default=None, max_length=63)
+    index: int | None = Field(default=None, ge=0, description="Insert position; appends if unset.")
+
+
+class _DocxTableIndex(_Params):
+    table: int = Field(ge=0)
+    index: int = Field(ge=0)
+
+
+class _DocxAddTableColumn(_Params):
+    table: int = Field(ge=0)
+    values: list[_CellValue] | None = Field(default=None, max_length=1000)
+    width_mm: float | None = Field(default=None, gt=0, le=1000)
+
+
+class _DocxColumnWidth(_DocxTableIndex):
+    width: float = Field(gt=0, le=1000)
+    unit: _Unit = "mm"
+
+
+class _DocxRowHeight(_DocxTableIndex):
+    height: float = Field(gt=0, le=1000)
+    unit: _Unit = "mm"
+
+
+class _DocxAddSection(_Params):
+    start_type: Literal["new_page", "continuous", "even_page", "odd_page", "new_column"] = (
+        "new_page"
+    )
+
+
+class _DocxPageSize(_Params):
+    paper: str | None = Field(default=None, description="A3, A4, A5, B4, B5, Letter or Legal.")
+    width: float | None = Field(default=None, gt=0, le=5000, description="Millimetres.")
+    height: float | None = Field(default=None, gt=0, le=5000, description="Millimetres.")
+    orientation: Literal["portrait", "landscape"] | None = None
+    section: int = Field(default=-1, description="Section index; -1 = last.")
+
+
+class _DocxOrientation(_Params):
+    orientation: Literal["portrait", "landscape"]
+    section: int = -1
+
+
+class _DocxMargins(_Params):
+    top: float | None = Field(default=None, ge=0, le=1000)
+    bottom: float | None = Field(default=None, ge=0, le=1000)
+    left: float | None = Field(default=None, ge=0, le=1000)
+    right: float | None = Field(default=None, ge=0, le=1000)
+    header: float | None = Field(default=None, ge=0, le=1000)
+    footer: float | None = Field(default=None, ge=0, le=1000)
+    gutter: float | None = Field(default=None, ge=0, le=1000)
+    section: int = -1
+
+
+class _DocxHeaderFooter(_RunFormat):
+    text: str = Field(default="", description="`{page}` and `{pages}` become fields.")
+    section: int = 0
+    which: Literal["primary", "first", "even"] = "primary"
+    alignment: _Alignment | None = None
+    page_number: bool = False
+    total_pages: bool = False
+
+
+class _DocxPageNumber(_RunFormat):
+    section: int = 0
+    position: Literal["header", "footer"] = "footer"
+    alignment: _Alignment = "center"
+    template: str = Field(default="{page}", max_length=200)
+
+
+class _DocxAddToc(_Params):
+    levels: str = Field(default="1-3", pattern=r"^[1-9]-[1-9]$")
+    title: str | None = "目錄"
+    index: int | None = Field(default=None, description="Body paragraph position; end if unset.")
+    hyperlinks: bool = True
+    page_break_after: bool = False
+    update_on_open: bool = True
+
+
+class _DocxRevisions(_Params):
+    author: str | None = None
+    ids: list[int] | None = Field(default=None, description="Revision ids; all when omitted.")
+
+
+class _DocxTrackChanges(_Params):
+    enabled: bool = True
+
+
+class _DocxAddComment(_Params):
+    text: str = Field(min_length=1)
+    paragraph: int | None = Field(default=None, description="0-based body paragraph.")
+    match: str | None = Field(default=None, min_length=1, description="Anchor on this text.")
+    author: str = Field(default="AnyDocument", min_length=1, max_length=100)
+    initials: str | None = Field(default=None, max_length=20)
+
+
+class _DocxDeleteComment(_Params):
+    comment_id: int
+
+
+class _DocxProperties(_Params):
+    title: str | None = None
+    author: str | None = None
+    subject: str | None = None
+    keywords: str | None = None
+
+
 # -- operation registry -----------------------------------------------------------------
 
 
@@ -299,10 +511,67 @@ _PDF_OPERATIONS: tuple[tuple[str, str, type[BaseModel], _Apply], ...] = (
     ("flatten_form", "Burn form values into the pages.", _NoParams, _call("flatten_form")),
 )
 
+
+def _docx_call(method: str) -> _Apply:
+    """Like :func:`_call`, reporting bad indexes (e.g. a missing table) as invalid operations."""
+    inner = _call(method)
+
+    def apply(doc: Document, params: BaseModel, ctx: _Context) -> None:
+        try:
+            inner(doc, params, ctx)
+        except OperationNotSupportedError as exc:
+            # Raised for out-of-range indexes; ``_run`` turns ValueError into an
+            # InvalidOperationError that names the failing operation.
+            raise ValueError(str(exc)) from exc
+
+    return apply
+
+
+_DOCX_OPERATIONS: tuple[tuple[str, str, type[BaseModel]], ...] = (
+    ("add_paragraph", "Append a paragraph.", _DocxAddParagraph),
+    ("add_heading", "Append a heading.", _DocxAddHeading),
+    ("add_list", "Append a bulleted or numbered list.", _DocxAddList),
+    ("add_page_break", "Append a page break.", _NoParams),
+    ("insert_paragraph", "Insert a paragraph after a body paragraph.", _DocxInsertParagraph),
+    ("set_paragraph_text", "Replace a paragraph's text.", _DocxSetParagraphText),
+    ("delete_paragraph", "Delete a body paragraph.", _DocxParagraphIndex),
+    ("replace_text", "Find and replace text, keeping formatting.", _DocxReplaceText),
+    ("add_table", "Append a table.", _DocxAddTable),
+    ("set_cell", "Set the text of a table cell.", _DocxSetCell),
+    ("merge_cells", "Merge a rectangular cell range.", _DocxMergeCells),
+    ("set_table_borders", "Set table borders.", _DocxTableBorders),
+    ("shade_cell", "Fill a table cell with a colour.", _DocxShadeCell),
+    ("add_table_row", "Insert a table row.", _DocxAddTableRow),
+    ("delete_table_row", "Delete a table row.", _DocxTableIndex),
+    ("add_table_column", "Append a table column.", _DocxAddTableColumn),
+    ("delete_table_column", "Delete a table column.", _DocxTableIndex),
+    ("set_column_width", "Set a table column width.", _DocxColumnWidth),
+    ("set_row_height", "Set a table row's minimum height.", _DocxRowHeight),
+    ("add_section", "Append a section.", _DocxAddSection),
+    ("set_page_size", "Set the paper size of a section.", _DocxPageSize),
+    ("set_orientation", "Set a section to portrait or landscape.", _DocxOrientation),
+    ("set_margins", "Set page margins (millimetres).", _DocxMargins),
+    ("set_header", "Set header text.", _DocxHeaderFooter),
+    ("set_footer", "Set footer text.", _DocxHeaderFooter),
+    ("add_page_number", "Insert a page number field.", _DocxPageNumber),
+    ("add_toc", "Insert a table of contents.", _DocxAddToc),
+    ("remove_toc", "Remove the table of contents.", _NoParams),
+    ("accept_revisions", "Accept tracked changes.", _DocxRevisions),
+    ("reject_revisions", "Reject tracked changes.", _DocxRevisions),
+    ("set_track_changes", "Switch Track Changes on or off.", _DocxTrackChanges),
+    ("add_comment", "Add a comment on a paragraph or text.", _DocxAddComment),
+    ("delete_comment", "Delete a comment.", _DocxDeleteComment),
+    ("set_properties", "Update title, author, subject or keywords.", _DocxProperties),
+)
+
 _REGISTRY: dict[str, dict[str, OperationSpec]] = {
     "pdf": {
         name: OperationSpec(name, "pdf", description, params, apply)
         for name, description, params, apply in _PDF_OPERATIONS
+    },
+    "docx": {
+        name: OperationSpec(name, "docx", description, params, _docx_call(name))
+        for name, description, params in _DOCX_OPERATIONS
     },
 }
 
