@@ -120,6 +120,37 @@ def clear_range(ws: Worksheet, cell_range: str) -> int:
     return n
 
 
+def merge_cells(ws: Worksheet, cell_range: str) -> str:
+    """Merge a rectangular range (at least two cells) and return its reference.
+
+    Like spreadsheet applications, only the top-left value is kept. A range that
+    overlaps an existing merge raises ``ValueError``.
+    """
+    ref = _norm(cell_range)
+    target = CellRange(ref)
+    if target.size["rows"] * target.size["columns"] < 2:
+        raise ValueError(f"A merge needs at least two cells: {cell_range!r}")
+    for existing in ws.merged_cells.ranges:
+        if not target.isdisjoint(existing):
+            raise ValueError(f"Range {ref} overlaps merged range {existing.coord}")
+    ws.merge_cells(ref)
+    return str(target.coord)
+
+
+def unmerge_cells(ws: Worksheet, cell_range: str | None = None) -> int:
+    """Unmerge the merged ranges intersecting ``cell_range`` (all when ``None``).
+
+    Returns the number of merged ranges removed.
+    """
+    target = CellRange(_norm(cell_range)) if cell_range is not None else None
+    victims = [
+        str(r.coord) for r in ws.merged_cells.ranges if target is None or not target.isdisjoint(r)
+    ]
+    for coord in victims:
+        ws.unmerge_cells(coord)
+    return len(victims)
+
+
 def _norm(ref: str) -> str:
     ref = ref.strip().upper().replace("$", "")
     if not re.fullmatch(r"[A-Z]{1,3}\d+(:[A-Z]{1,3}\d+)?", ref):

@@ -235,6 +235,18 @@ class XlsxDocument:
         _edit.delete_cols(self._sheet(sheet), at, amount)
         self._touch()
 
+    def merge_cells(self, sheet: int | str, cell_range: str) -> str:
+        """Merge a range (only the top-left value is kept); return the merged reference."""
+        ref = _edit.merge_cells(self._sheet(sheet), cell_range)
+        self._touch()
+        return ref
+
+    def unmerge_cells(self, sheet: int | str, cell_range: str | None = None) -> int:
+        """Unmerge ranges intersecting ``cell_range`` (all when ``None``); return the count."""
+        n = _edit.unmerge_cells(self._sheet(sheet), cell_range)
+        self._touch()
+        return n
+
     # -- formatting and layout (T062) --------------------------------------
 
     def set_number_format(self, sheet: int | str, cell_range: str, fmt: str) -> int:

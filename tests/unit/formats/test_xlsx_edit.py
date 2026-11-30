@@ -173,3 +173,29 @@ def test_edit_existing_file_preserves_content(sample: object) -> None:
     again = anydoc.open(out)
     assert again.rows()[: len(before)] != []  # type: ignore[attr-defined]
     assert any(c.value == "新增" for c in again.cells())  # type: ignore[attr-defined]
+
+
+def test_merge_and_unmerge_cells_roundtrip() -> None:
+    doc = _new()
+    doc.set_range(0, "A1", [["標題", "x"], [1, 2]])
+    assert doc.merge_cells(0, "$a$1:b1") == "A1:B1"
+    assert doc.merge_cells(0, "A3:A4") == "A3:A4"
+    again = _roundtrip(doc)
+    assert sorted(again.merged_cells(0)) == ["A1:B1", "A3:A4"]
+    assert again.rows(0)[0][0] == "標題"
+    assert again.unmerge_cells(0, "B1:C9") == 1
+    assert again.merged_cells(0) == ["A3:A4"]
+    assert again.unmerge_cells(0) == 1
+    assert _roundtrip(again).merged_cells(0) == []
+
+
+def test_merge_cells_errors() -> None:
+    doc = _new()
+    doc.merge_cells(0, "B2:C3")
+    with pytest.raises(ValueError, match="overlaps"):
+        doc.merge_cells(0, "C3:D4")
+    with pytest.raises(ValueError, match="two cells"):
+        doc.merge_cells(0, "A1:A1")
+    with pytest.raises(ValueError, match="Invalid cell reference"):
+        doc.merge_cells(0, "A1-B2")
+    assert doc.unmerge_cells(0, "E5") == 0

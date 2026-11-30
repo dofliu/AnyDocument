@@ -355,3 +355,78 @@ def test_edit_docx_invalid_400_keeps_document(client: TestClient) -> None:
         assert _code(response) == "invalid_operation"
     assert client.get(f"/docs/{doc_id}/download").content == before
     assert client.get(f"/docs/{doc_id}/history").json()["version"] == 0
+
+
+# -- XLSX (T103c) -----------------------------------------------------------------------
+
+
+def _xlsx_rows(client: TestClient, doc_id: str, sheet: int = 0) -> list[list[Any]]:
+    from openpyxl import load_workbook
+
+    response = client.get(f"/docs/{doc_id}/download")
+    assert response.status_code == 200
+    ws = load_workbook(io.BytesIO(response.content)).worksheets[sheet]
+    return [list(r) for r in ws.iter_rows(values_only=True)]
+
+
+def test_operations_xlsx(client: TestClient) -> None:
+    from tests.fixtures.generate import make_xlsx
+
+    doc_id = _upload(client, "a.xlsx", make_xlsx())
+    body = client.get(f"/docs/{doc_id}/operations").json()
+    assert body["format"] == "xlsx" and body["editable"] is True
+    ops = {item["op"]: item for item in body["operations"]}
+    assert {"set_cell", "set_range", "add_sheet", "sort_range", "set_font", "merge_cells"} <= set(
+        ops
+    )
+    assert ops["set_cell"]["params"]["required"] == ["cell", "value"]
+    assert "range" in ops["sort_range"]["params"]["properties"]
+
+
+def test_edit_xlsx_undo_redo_and_views(client: TestClient) -> None:
+    from tests.fixtures.generate import make_xlsx
+
+    doc_id = _upload(client, "成績.xlsx", make_xlsx())
+    response = _edit(
+        client,
+        doc_id,
+        _op("set_range", top_left="A5", rows=[["趙六", "研發部", 99]]),
+        _op(
+            "sort_range", range="A1:C5", keys=[{"column": "C", "ascending": False}], has_header=True
+        ),
+        _op("add_sheet", title="摘要", index=0),
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["version"] == 1
+    assert body["operations"] == ["set_range", "sort_range", "add_sheet"]
+    rows = _xlsx_rows(client, doc_id, 1)
+    assert [r[0] for r in rows[1:5]] == ["趙六", "王小明", "陳美玲", "林志豪"]
+    parts = client.get(f"/docs/{doc_id}/parts").json()
+    assert "摘要" in str(parts)
+    text = client.get(f"/docs/{doc_id}/text", params={"format": "plain"})
+    assert "趙六" in text.text
+
+    assert client.post(f"/docs/{doc_id}/undo").status_code == 200
+    assert "趙六" not in str(_xlsx_rows(client, doc_id, 0))
+    assert client.post(f"/docs/{doc_id}/redo").status_code == 200
+    assert _xlsx_rows(client, doc_id, 1)[1][0] == "趙六"
+
+
+def test_edit_xlsx_invalid_400_keeps_document(client: TestClient) -> None:
+    from tests.fixtures.generate import make_xlsx
+
+    doc_id = _upload(client, "a.xlsx", make_xlsx())
+    before = client.get(f"/docs/{doc_id}/download").content
+    for ops in (
+        [_op("set_cell", sheet="不存在", cell="A1", value=1)],
+        [_op("set_cell", cell="A0", value=1)],
+        [_op("set_fill", range="A1:XFD1048576", color="FF0000")],
+        [_op("add_paragraph", text="x")],
+    ):
+        response = _edit(client, doc_id, *ops)
+        assert response.status_code == 400, response.text
+        assert _code(response) == "invalid_operation"
+        assert "operations[0]" in response.json()["error"]["message"]
+    assert client.get(f"/docs/{doc_id}/download").content == before
+    assert client.get(f"/docs/{doc_id}/history").json()["version"] == 0

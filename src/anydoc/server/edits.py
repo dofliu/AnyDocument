@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -29,17 +30,28 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from openpyxl.utils import get_column_letter
+from openpyxl.utils.exceptions import CellCoordinatesException
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 
 import anydoc
 from anydoc.core.errors import AnyDocError, OperationNotSupportedError, SecurityLimitError
 from anydoc.core.model import Document
+from anydoc.formats.xlsx.edit import get_sheet
 
 __all__ = [
     "DEFAULT_MAX_HISTORY",
     "MAX_OPERATIONS",
+    "MAX_XLSX_CELLS",
     "VERSIONS_DIR_NAME",
     "DocumentEditor",
     "EditHistory",
@@ -422,6 +434,345 @@ class _DocxProperties(_Params):
     keywords: str | None = None
 
 
+# -- XLSX parameter models --------------------------------------------------------------
+
+MAX_XLSX_CELLS = 100_000
+"""Largest number of cells one XLSX operation may write, format, sort or merge."""
+
+_XLSX_MAX_ROW = 1_048_576
+_XLSX_MAX_COL = 16_384
+_XLSX_REF = re.compile(r"\$?([A-Za-z]{1,3})\$?(\d{1,7})")
+_XLSX_COL = re.compile(r"\$?([A-Za-z]{1,3})")
+_XLSX_ROW = re.compile(r"\$?(\d{1,7})")
+
+
+def _xlsx_col_index(letters: str) -> int:
+    index = 0
+    for ch in letters.upper():
+        index = index * 26 + ord(ch) - 64
+    return index
+
+
+def _xlsx_check_ref(ref: str) -> str:
+    """Validate an ``A1`` reference within the sheet limits (``XFD1048576``)."""
+    m = _XLSX_REF.fullmatch(ref.strip())
+    if m is None:
+        raise ValueError(f"invalid cell reference {ref!r}")
+    col, row = _xlsx_col_index(m.group(1)), int(m.group(2))
+    if not (1 <= col <= _XLSX_MAX_COL and 1 <= row <= _XLSX_MAX_ROW):
+        raise ValueError(f"cell reference {ref!r} is outside the sheet")
+    return ref.strip()
+
+
+def _xlsx_check_range(ref: str) -> str:
+    """Validate ``A1``, ``A1:C3``, a column span ``A:C`` or a row span ``2:4``."""
+    text = ref.strip()
+    lo, sep, hi = text.partition(":")
+    if not sep:
+        return _xlsx_check_ref(text)
+    if _XLSX_REF.fullmatch(lo) and _XLSX_REF.fullmatch(hi):
+        _xlsx_check_ref(lo)
+        _xlsx_check_ref(hi)
+        return text
+    cols = _XLSX_COL.fullmatch(lo), _XLSX_COL.fullmatch(hi)
+    if cols[0] and cols[1]:
+        if max(_xlsx_col_index(c.group(1)) for c in cols if c) > _XLSX_MAX_COL:
+            raise ValueError(f"range {ref!r} is outside the sheet")
+        return text
+    rows = _XLSX_ROW.fullmatch(lo), _XLSX_ROW.fullmatch(hi)
+    if rows[0] and rows[1]:
+        if not all(1 <= int(r.group(1)) <= _XLSX_MAX_ROW for r in rows if r):
+            raise ValueError(f"range {ref!r} is outside the sheet")
+        return text
+    raise ValueError(f"invalid range {ref!r}")
+
+
+def _xlsx_check_column(column: str | int) -> str | int:
+    if isinstance(column, int):
+        if not 1 <= column <= _XLSX_MAX_COL:
+            raise ValueError(f"column {column} is outside the sheet")
+        return column
+    m = _XLSX_COL.fullmatch(column.strip())
+    if m is None or _xlsx_col_index(m.group(1)) > _XLSX_MAX_COL:
+        raise ValueError(f"invalid column {column!r}")
+    return m.group(1).upper()
+
+
+_CellRef = Annotated[str, AfterValidator(_xlsx_check_ref)]
+_CellRange = Annotated[str, AfterValidator(_xlsx_check_range)]
+_Column = Annotated[str | int, AfterValidator(_xlsx_check_column)]
+_Sheet = int | str
+_SheetField = Field(default=0, description="Sheet index (0-based) or name.")
+_RangeField = Field(alias="range", description="`A1`, `A1:C3`, `A:C` or `2:4`.")
+_Rows = Field(ge=1, le=_XLSX_MAX_ROW)
+
+
+class _XlsxSheet(_Params):
+    sheet: _Sheet = _SheetField
+
+
+class _XlsxTarget(_Params):
+    sheet: _Sheet = Field(description="Sheet index (0-based) or name.")
+
+
+class _XlsxRange(_XlsxSheet):
+    cell_range: _CellRange = _RangeField
+
+
+class _XlsxSetCell(_XlsxSheet):
+    cell: _CellRef
+    value: _CellValue = Field(description="`=...` strings become formulas; null clears.")
+
+
+class _XlsxSetRange(_XlsxSheet):
+    top_left: _CellRef = "A1"
+    rows: list[list[_CellValue]] = Field(min_length=1, max_length=10_000)
+
+    @field_validator("rows")
+    @classmethod
+    def _limit(cls, rows: list[list[_CellValue]]) -> list[list[_CellValue]]:
+        if sum(len(r) for r in rows) > MAX_XLSX_CELLS:
+            raise ValueError(f"at most {MAX_XLSX_CELLS} cells per operation")
+        if max(len(r) for r in rows) > _XLSX_MAX_COL:
+            raise ValueError(f"at most {_XLSX_MAX_COL} columns")
+        return rows
+
+
+_Title = Field(min_length=1, max_length=31)
+
+
+class _XlsxAddSheet(_Params):
+    title: str = _Title
+    index: int | None = Field(default=None, ge=0, description="Position; appends if unset.")
+
+
+class _XlsxRenameSheet(_XlsxTarget):
+    title: str = _Title
+
+
+class _XlsxMoveSheet(_XlsxTarget):
+    index: int = Field(ge=0, description="New 0-based position.")
+
+
+class _XlsxRows(_XlsxSheet):
+    at: int = Field(ge=1, le=_XLSX_MAX_ROW, description="1-based row.")
+    amount: int = Field(default=1, ge=1, le=10_000)
+
+
+class _XlsxCols(_XlsxSheet):
+    at: _Column = Field(description="Column letter or 1-based index.")
+    amount: int = Field(default=1, ge=1, le=1_000)
+
+
+class _XlsxUnmerge(_XlsxSheet):
+    cell_range: _CellRange | None = Field(
+        default=None, alias="range", description="Unmerge merges touching this range; all if unset."
+    )
+
+
+class _XlsxNumberFormat(_XlsxRange):
+    fmt: str = Field(
+        alias="format",
+        min_length=1,
+        max_length=255,
+        description="Preset (`percent`, `thousands`, `date`…) or a format code.",
+    )
+
+
+class _XlsxFont(_XlsxRange):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    size: float | None = Field(default=None, gt=0, le=409)
+    bold: bool | None = None
+    italic: bool | None = None
+    underline: bool | Literal["single", "double", "singleAccounting", "doubleAccounting"] | None = (
+        None
+    )
+    strike: bool | None = None
+    color: str | None = Field(default=None, max_length=20, description="`RRGGBB` or a name.")
+
+
+class _XlsxFill(_XlsxRange):
+    color: str | None = Field(max_length=20, description="Fill colour; null removes the fill.")
+
+
+class _XlsxAlignment(_XlsxRange):
+    horizontal: (
+        Literal["general", "left", "center", "right", "fill", "justify", "centerContinuous"] | None
+    ) = None
+    vertical: Literal["top", "center", "bottom", "justify", "distributed"] | None = None
+    wrap: bool | None = None
+    indent: int | None = Field(default=None, ge=0, le=250)
+    rotation: int | None = Field(default=None, ge=-90, le=90)
+    shrink: bool | None = None
+
+
+_BorderStyle = Literal[
+    "thin",
+    "medium",
+    "thick",
+    "dashed",
+    "dotted",
+    "double",
+    "hair",
+    "mediumDashed",
+    "dashDot",
+    "mediumDashDot",
+    "dashDotDot",
+    "mediumDashDotDot",
+    "slantDashDot",
+]
+
+
+_Side = Literal["left", "right", "top", "bottom"]
+
+
+def _all_sides() -> list[_Side]:
+    return ["left", "right", "top", "bottom"]
+
+
+class _XlsxBorder(_XlsxRange):
+    style: _BorderStyle | None = Field(default="thin", description="null removes borders.")
+    color: str = Field(default="000000", max_length=20)
+    sides: list[_Side] = Field(default_factory=_all_sides, min_length=1)
+    outline: bool = Field(default=False, description="Only the outer edge of the range.")
+
+
+class _XlsxColumnWidth(_XlsxSheet):
+    column: _Column
+    width: float = Field(ge=0, le=255, description="Characters.")
+
+
+class _XlsxRowHeight(_XlsxSheet):
+    row: int = _Rows
+    height: float = Field(ge=0, le=409, description="Points.")
+
+
+class _XlsxFreeze(_XlsxSheet):
+    cell: _CellRef | None = Field(description="Top-left unfrozen cell; null unfreezes.")
+
+
+class _XlsxHidden(_XlsxSheet):
+    rows: tuple[Annotated[int, _Rows], Annotated[int, _Rows]] | None = None
+    cols: tuple[_Column, _Column] | None = None
+    hidden: bool = True
+
+
+class _XlsxSheetState(_XlsxTarget):
+    state: Literal["visible", "hidden", "veryHidden"]
+
+
+class _XlsxSortKey(_Params):
+    column: _Column = Field(description="Column letter (or 1-based index) inside the range.")
+    ascending: bool = True
+
+
+class _XlsxSort(_XlsxRange):
+    keys: list[_XlsxSortKey] = Field(min_length=1, max_length=64)
+    has_header: bool = False
+    case_sensitive: bool = False
+
+
+class _XlsxDuplicates(_XlsxRange):
+    columns: list[_Column] | None = Field(default=None, max_length=_XLSX_MAX_COL)
+    has_header: bool = True
+    case_sensitive: bool = False
+
+
+class _XlsxAutoFilter(_XlsxRange):
+    criteria: dict[str, list[_CellValue]] | None = Field(
+        default=None, description="Column letter -> accepted values; other rows are hidden."
+    )
+
+
+class _XlsxAddChart(_XlsxSheet):
+    kind: Literal["bar", "column", "line", "pie", "scatter"]
+    data: _CellRange
+    categories: _CellRange | None = None
+    anchor: _CellRef = "H2"
+    title: str | None = Field(default=None, max_length=255)
+    x_title: str | None = Field(default=None, max_length=255)
+    y_title: str | None = Field(default=None, max_length=255)
+    titles_from_data: bool = True
+    series_in_rows: bool = False
+    stacked: bool = False
+    width: float = Field(default=15.0, gt=0, le=100, description="Centimetres.")
+    height: float = Field(default=7.5, gt=0, le=100, description="Centimetres.")
+    legend: Literal["r", "l", "t", "b", "tr"] | None = "r"
+
+
+class _XlsxRemoveIndexed(_XlsxSheet):
+    index: int | None = Field(default=None, ge=0, description="Remove one; all if unset.")
+
+
+class _XlsxConditionalFormat(_XlsxRange):
+    kind: Literal[
+        "cell_is",
+        "text",
+        "formula",
+        "color_scale",
+        "data_bar",
+        "top_n",
+        "bottom_n",
+        "duplicates",
+        "unique",
+        "blanks",
+        "not_blanks",
+        "errors",
+    ]
+    operator: str | None = Field(default=None, max_length=20)
+    value: _CellValue = None
+    value2: _CellValue = None
+    formula: str | None = Field(default=None, max_length=8192)
+    text: str | None = Field(default=None, max_length=255)
+    rank: int = Field(default=10, ge=1, le=1000)
+    percent: bool = False
+    font_color: str | None = Field(default=None, max_length=20)
+    fill: str | None = Field(default=None, max_length=20)
+    bold: bool | None = None
+    italic: bool | None = None
+    colors: list[str] | None = Field(default=None, min_length=2, max_length=3)
+    bar_color: str = Field(default="638EC6", max_length=20)
+    stop_if_true: bool = False
+
+
+class _XlsxRemoveConditional(_XlsxSheet):
+    cell_range: _CellRange | None = Field(
+        default=None, alias="range", description="Remove rules on this range; all if unset."
+    )
+
+
+class _XlsxDataValidation(_XlsxRange):
+    kind: Literal["list", "whole", "decimal", "date", "time", "text_length", "custom"]
+    items: list[_CellValue] | None = Field(default=None, min_length=1, max_length=255)
+    source: str | None = Field(default=None, max_length=255)
+    operator: str = Field(default="between", max_length=20)
+    value: _CellValue = None
+    value2: _CellValue = None
+    formula: str | None = Field(default=None, max_length=8192)
+    allow_blank: bool = True
+    show_dropdown: bool = True
+    error_title: str | None = Field(default=None, max_length=32)
+    error: str | None = Field(default=None, max_length=255)
+    error_style: Literal["stop", "warning", "information"] = "stop"
+    prompt_title: str | None = Field(default=None, max_length=32)
+    prompt: str | None = Field(default=None, max_length=255)
+
+
+class _XlsxPivotValue(_Params):
+    field: str = Field(min_length=1)
+    aggregate: Literal["sum", "count", "average", "min", "max", "median"] = "sum"
+
+
+class _XlsxPivot(_XlsxSheet):
+    source_range: _CellRange = Field(description="Source data with a header row.")
+    target_title: str = _Title
+    rows: list[str] = Field(max_length=10)
+    columns: list[str] = Field(default_factory=list, max_length=10)
+    values: list[str | _XlsxPivotValue] = Field(min_length=1, max_length=20)
+    totals: bool = True
+    filters: dict[str, list[_CellValue]] | None = None
+
+
 # -- operation registry -----------------------------------------------------------------
 
 
@@ -564,6 +915,261 @@ _DOCX_OPERATIONS: tuple[tuple[str, str, type[BaseModel]], ...] = (
     ("set_properties", "Update title, author, subject or keywords.", _DocxProperties),
 )
 
+
+def _xlsx_letter(column: str | int) -> str:
+    return column if isinstance(column, str) else get_column_letter(column)
+
+
+def _xlsx_cell_count(ws: Any, ref: str) -> int:
+    """Number of cells a range spans (column/row spans use the sheet's used area)."""
+    lo, _, hi = ref.strip().partition(":")
+    hi = hi or lo
+    a, b = _XLSX_REF.fullmatch(lo), _XLSX_REF.fullmatch(hi)
+    if a and b:
+        cols = abs(_xlsx_col_index(a.group(1)) - _xlsx_col_index(b.group(1))) + 1
+        rows = abs(int(a.group(2)) - int(b.group(2))) + 1
+        return cols * rows
+    ca, cb = _XLSX_COL.fullmatch(lo), _XLSX_COL.fullmatch(hi)
+    if ca and cb:
+        cols = abs(_xlsx_col_index(ca.group(1)) - _xlsx_col_index(cb.group(1))) + 1
+        return cols * max(int(ws.max_row), 1)
+    ra, rb = _XLSX_ROW.fullmatch(lo), _XLSX_ROW.fullmatch(hi)
+    if ra and rb:
+        return (abs(int(ra.group(1)) - int(rb.group(1))) + 1) * max(int(ws.max_column), 1)
+    raise ValueError(f"invalid range {ref!r}")
+
+
+_Prepare = Callable[[dict[str, Any]], dict[str, Any]]
+
+
+def _xlsx_call(method: str, *, limit: str | None = None, prepare: _Prepare | None = None) -> _Apply:
+    """Call ``XlsxDocument.<method>`` with every parameter (defaults mirror the method's).
+
+    ``limit`` names a range parameter whose cell count must not exceed
+    :data:`MAX_XLSX_CELLS`; ``prepare`` adapts the parameters to the method signature.
+    """
+
+    def apply(doc: Document, params: BaseModel, _: _Context) -> None:
+        kwargs = params.model_dump()
+        if prepare is not None:
+            kwargs = prepare(kwargs)
+        if limit is not None and kwargs.get(limit) is not None:
+            ws = get_sheet(doc.native, kwargs["sheet"])  # type: ignore[attr-defined]
+            if _xlsx_cell_count(ws, kwargs[limit]) > MAX_XLSX_CELLS:
+                raise ValueError(f"{kwargs[limit]} spans more than {MAX_XLSX_CELLS} cells")
+        try:
+            getattr(doc, method)(**kwargs)
+        except (CellCoordinatesException, OperationNotSupportedError) as exc:
+            raise ValueError(str(exc)) from exc
+
+    return apply
+
+
+def _rename(**names: str) -> _Prepare:
+    def prepare(kwargs: dict[str, Any]) -> dict[str, Any]:
+        return {names.get(k, k): v for k, v in kwargs.items()}
+
+    return prepare
+
+
+def _xlsx_cols_at(kwargs: dict[str, Any]) -> dict[str, Any]:
+    at = kwargs["at"]
+    return {**kwargs, "at": at if isinstance(at, int) else _xlsx_col_index(at)}
+
+
+def _xlsx_border(kwargs: dict[str, Any]) -> dict[str, Any]:
+    return {**kwargs, "sides": tuple(kwargs["sides"])}
+
+
+def _xlsx_hidden(kwargs: dict[str, Any]) -> dict[str, Any]:
+    cols = kwargs["cols"]
+    if cols is not None:
+        cols = (_xlsx_letter(cols[0]), _xlsx_letter(cols[1]))
+    rows = tuple(kwargs["rows"]) if kwargs["rows"] is not None else None
+    return {**kwargs, "rows": rows, "cols": cols}
+
+
+def _xlsx_sort(kwargs: dict[str, Any]) -> dict[str, Any]:
+    keys = [(_xlsx_letter(k["column"]), k["ascending"]) for k in kwargs["keys"]]
+    return {**kwargs, "keys": keys}
+
+
+def _xlsx_duplicates(kwargs: dict[str, Any]) -> dict[str, Any]:
+    columns = kwargs["columns"]
+    return {**kwargs, "columns": None if columns is None else [_xlsx_letter(c) for c in columns]}
+
+
+def _xlsx_filter(kwargs: dict[str, Any]) -> dict[str, Any]:
+    criteria = kwargs["criteria"]
+    if criteria is not None:
+        criteria = {str(_xlsx_check_column(k)): v for k, v in criteria.items()}
+    return {**kwargs, "criteria": criteria}
+
+
+def _xlsx_pivot(kwargs: dict[str, Any]) -> dict[str, Any]:
+    values = [v if isinstance(v, str) else (v["field"], v["aggregate"]) for v in kwargs["values"]]
+    return {**kwargs, "values": values}
+
+
+_XLSX_OPERATIONS: tuple[tuple[str, str, type[BaseModel], _Apply], ...] = (
+    (
+        "set_cell",
+        "Write a cell (`=...` becomes a formula).",
+        _XlsxSetCell,
+        _xlsx_call("set_cell", prepare=_rename(cell="coordinate")),
+    ),
+    ("set_range", "Write a 2-D block of values.", _XlsxSetRange, _xlsx_call("set_range")),
+    (
+        "clear_range",
+        "Clear values in a range (formatting kept).",
+        _XlsxRange,
+        _xlsx_call("clear_range", limit="cell_range"),
+    ),
+    ("add_sheet", "Add an empty sheet.", _XlsxAddSheet, _xlsx_call("add_sheet")),
+    ("delete_sheet", "Delete a sheet.", _XlsxTarget, _xlsx_call("delete_sheet")),
+    (
+        "rename_sheet",
+        "Rename a sheet (formula references follow).",
+        _XlsxRenameSheet,
+        _xlsx_call("rename_sheet"),
+    ),
+    (
+        "copy_sheet",
+        "Duplicate a sheet after the source.",
+        _XlsxRenameSheet,
+        _xlsx_call("copy_sheet"),
+    ),
+    ("move_sheet", "Move a sheet to a new position.", _XlsxMoveSheet, _xlsx_call("move_sheet")),
+    (
+        "set_sheet_state",
+        "Show or hide a sheet.",
+        _XlsxSheetState,
+        _xlsx_call("set_sheet_state"),
+    ),
+    ("insert_rows", "Insert blank rows.", _XlsxRows, _xlsx_call("insert_rows")),
+    ("delete_rows", "Delete rows.", _XlsxRows, _xlsx_call("delete_rows")),
+    (
+        "insert_cols",
+        "Insert blank columns.",
+        _XlsxCols,
+        _xlsx_call("insert_cols", prepare=_xlsx_cols_at),
+    ),
+    (
+        "delete_cols",
+        "Delete columns.",
+        _XlsxCols,
+        _xlsx_call("delete_cols", prepare=_xlsx_cols_at),
+    ),
+    (
+        "merge_cells",
+        "Merge a range (top-left value kept).",
+        _XlsxRange,
+        _xlsx_call("merge_cells", limit="cell_range"),
+    ),
+    ("unmerge_cells", "Unmerge merged ranges.", _XlsxUnmerge, _xlsx_call("unmerge_cells")),
+    (
+        "set_number_format",
+        "Apply a number format.",
+        _XlsxNumberFormat,
+        _xlsx_call("set_number_format", limit="cell_range"),
+    ),
+    ("set_font", "Change font attributes.", _XlsxFont, _xlsx_call("set_font", limit="cell_range")),
+    ("set_fill", "Set a solid fill colour.", _XlsxFill, _xlsx_call("set_fill", limit="cell_range")),
+    (
+        "set_alignment",
+        "Change alignment and wrapping.",
+        _XlsxAlignment,
+        _xlsx_call("set_alignment", limit="cell_range"),
+    ),
+    (
+        "set_border",
+        "Set or remove cell borders.",
+        _XlsxBorder,
+        _xlsx_call("set_border", limit="cell_range", prepare=_xlsx_border),
+    ),
+    (
+        "set_column_width",
+        "Set a column width.",
+        _XlsxColumnWidth,
+        _xlsx_call("set_column_width"),
+    ),
+    ("set_row_height", "Set a row height.", _XlsxRowHeight, _xlsx_call("set_row_height")),
+    (
+        "auto_fit_columns",
+        "Size columns to their content.",
+        _XlsxSheet,
+        _xlsx_call("auto_fit_columns"),
+    ),
+    ("freeze_panes", "Freeze or unfreeze panes.", _XlsxFreeze, _xlsx_call("freeze_panes")),
+    (
+        "set_hidden",
+        "Hide or unhide rows/columns.",
+        _XlsxHidden,
+        _xlsx_call("set_hidden", prepare=_xlsx_hidden),
+    ),
+    (
+        "sort_range",
+        "Sort the rows of a range.",
+        _XlsxSort,
+        _xlsx_call("sort_range", limit="cell_range", prepare=_xlsx_sort),
+    ),
+    (
+        "remove_duplicates",
+        "Remove duplicate rows from a range.",
+        _XlsxDuplicates,
+        _xlsx_call("remove_duplicates", limit="cell_range", prepare=_xlsx_duplicates),
+    ),
+    (
+        "set_auto_filter",
+        "Install an AutoFilter, optionally filtering rows.",
+        _XlsxAutoFilter,
+        _xlsx_call("set_auto_filter", limit="cell_range", prepare=_xlsx_filter),
+    ),
+    (
+        "clear_auto_filter",
+        "Remove the AutoFilter and show its rows.",
+        _XlsxSheet,
+        _xlsx_call("clear_auto_filter"),
+    ),
+    ("add_chart", "Add a chart.", _XlsxAddChart, _xlsx_call("add_chart")),
+    (
+        "remove_charts",
+        "Remove one or all charts.",
+        _XlsxRemoveIndexed,
+        _xlsx_call("remove_charts"),
+    ),
+    (
+        "add_conditional_format",
+        "Add a conditional-format rule.",
+        _XlsxConditionalFormat,
+        _xlsx_call("add_conditional_format"),
+    ),
+    (
+        "remove_conditional_formats",
+        "Remove conditional-format rules.",
+        _XlsxRemoveConditional,
+        _xlsx_call("remove_conditional_formats"),
+    ),
+    (
+        "add_data_validation",
+        "Add a data-validation rule.",
+        _XlsxDataValidation,
+        _xlsx_call("add_data_validation"),
+    ),
+    (
+        "remove_data_validations",
+        "Remove one or all data-validation rules.",
+        _XlsxRemoveIndexed,
+        _xlsx_call("remove_data_validations"),
+    ),
+    (
+        "pivot_table",
+        "Compute a pivot table into a new sheet.",
+        _XlsxPivot,
+        _xlsx_call("pivot_table", limit="source_range", prepare=_xlsx_pivot),
+    ),
+)
+
 _REGISTRY: dict[str, dict[str, OperationSpec]] = {
     "pdf": {
         name: OperationSpec(name, "pdf", description, params, apply)
@@ -572,6 +1178,10 @@ _REGISTRY: dict[str, dict[str, OperationSpec]] = {
     "docx": {
         name: OperationSpec(name, "docx", description, params, _docx_call(name))
         for name, description, params in _DOCX_OPERATIONS
+    },
+    "xlsx": {
+        name: OperationSpec(name, "xlsx", description, params, apply)
+        for name, description, params, apply in _XLSX_OPERATIONS
     },
 }
 
