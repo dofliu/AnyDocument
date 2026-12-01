@@ -46,11 +46,13 @@ from pydantic import (
 import anydoc
 from anydoc.core.errors import AnyDocError, OperationNotSupportedError, SecurityLimitError
 from anydoc.core.model import Document
+from anydoc.formats.pptx.shapes import SHAPE_KINDS, to_emu
 from anydoc.formats.xlsx.edit import get_sheet
 
 __all__ = [
     "DEFAULT_MAX_HISTORY",
     "MAX_OPERATIONS",
+    "MAX_PPTX_TEXT",
     "MAX_XLSX_CELLS",
     "VERSIONS_DIR_NAME",
     "DocumentEditor",
@@ -773,6 +775,170 @@ class _XlsxPivot(_XlsxSheet):
     filters: dict[str, list[_CellValue]] | None = None
 
 
+# -- PPTX parameters ------------------------------------------------------------------
+
+MAX_PPTX_TEXT = 100_000
+"""Longest text (characters, all paragraphs together) one PPTX operation may write."""
+
+_PPTX_MAX_EMU = 10 * 51_206_400  # ten times the largest slide edge PowerPoint allows (56 in)
+_PPTX_COLOR = r"^#?[0-9a-fA-F]{6}$"
+_PPTX_COLOR_OR_NONE = r"^(#?[0-9a-fA-F]{6}|[nN][oO][nN][eE])$"
+
+
+def _pptx_check_length(value: int | float | str) -> int | float | str:
+    """Validate a length (EMU number or ``"2.5cm"``-style string) within sane bounds."""
+    try:
+        emu = to_emu(value)
+    except ValueError as exc:
+        raise ValueError(f"{exc}; use EMU or a number with emu/pt/mm/cm/in") from None
+    if abs(emu) > _PPTX_MAX_EMU:
+        raise ValueError(f"length {value!r} is out of range")
+    return value
+
+
+def _pptx_check_text(value: str | list[str]) -> str | list[str]:
+    total = len(value) if isinstance(value, str) else sum(len(line) for line in value)
+    if total > MAX_PPTX_TEXT:
+        raise ValueError(f"text is longer than {MAX_PPTX_TEXT} characters")
+    return value
+
+
+_PptxLength = Annotated[
+    int | float | str,
+    AfterValidator(_pptx_check_length),
+    Field(description='EMU, or a number with a unit: "2.5cm", "30mm", "1in", "12pt".'),
+]
+_PptxText = Annotated[
+    str | Annotated[list[str], Field(max_length=1000)],
+    AfterValidator(_pptx_check_text),
+    Field(description="A string, or a list of paragraphs."),
+]
+_PptxColor = Annotated[str, Field(pattern=_PPTX_COLOR, description="`RRGGBB` or `#RRGGBB`.")]
+_PptxColorOrNone = Annotated[
+    str, Field(pattern=_PPTX_COLOR_OR_NONE, description='`RRGGBB`, `#RRGGBB` or `"none"`.')
+]
+_PptxSlide = Annotated[int, Field(ge=0, description="0-based slide index.")]
+_PptxAlign = Literal["left", "center", "right", "justify"]
+
+
+class _PptxFont(_Params):
+    bold: bool | None = None
+    italic: bool | None = None
+    underline: bool | None = None
+    size: float | None = Field(default=None, gt=0, le=4000, description="Points.")
+    color: _PptxColor | None = None
+    font: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class _PptxFillLine(_Params):
+    fill: _PptxColorOrNone | None = None
+    line_color: _PptxColorOrNone | None = None
+    line_width: float | None = Field(default=None, ge=0, le=1584, description="Points.")
+
+
+class _PptxBox(_Params):
+    left: _PptxLength
+    top: _PptxLength
+    width: _PptxLength
+    height: _PptxLength
+
+
+class _PptxAddSlide(_Params):
+    layout: int | Annotated[str, Field(min_length=1, max_length=200)] = Field(
+        default=1, description="Layout index or name."
+    )
+    index: int | None = Field(default=None, ge=0, description="Insert position; end if omitted.")
+    title: Annotated[str, Field(max_length=MAX_PPTX_TEXT)] | None = None
+    body: _PptxText | None = None
+    notes: Annotated[str, Field(max_length=MAX_PPTX_TEXT)] | None = None
+
+
+class _PptxSlideIndex(_Params):
+    index: _PptxSlide
+
+
+class _PptxDuplicateSlide(_PptxSlideIndex):
+    to: int | None = Field(default=None, ge=0, description="Position of the copy; next if omitted.")
+
+
+class _PptxMoveSlide(_PptxSlideIndex):
+    to: int = Field(ge=0)
+
+
+class _PptxReorderSlides(_Params):
+    order: list[int] = Field(min_length=1, description="Permutation of the 0-based slides.")
+
+
+class _PptxNotes(_PptxSlideIndex):
+    text: str = Field(max_length=MAX_PPTX_TEXT, description="Empty string clears the notes.")
+
+
+class _PptxShape(_Params):
+    slide: _PptxSlide
+    shape_id: int = Field(ge=0, description="Shape id as listed by the slide's parts.")
+
+
+class _PptxAddTextbox(_PptxFont, _PptxFillLine, _PptxBox):
+    slide: _PptxSlide
+    text: _PptxText
+    align: _PptxAlign | None = None
+    anchor: Literal["top", "middle", "bottom"] | None = None
+    word_wrap: bool = True
+
+
+class _PptxSetText(_PptxShape):
+    text: _PptxText
+
+
+class _PptxAddParagraph(_PptxFont, _PptxShape):
+    text: str = Field(max_length=MAX_PPTX_TEXT)
+    level: int = Field(default=0, ge=0, le=8)
+    align: _PptxAlign | None = None
+
+
+class _PptxFormatText(_PptxFont, _PptxShape):
+    paragraph: int | None = Field(default=None, ge=0, description="0-based; all when omitted.")
+    align: _PptxAlign | None = None
+    level: int | None = Field(default=None, ge=0, le=8)
+    anchor: Literal["top", "middle", "bottom"] | None = None
+    word_wrap: bool | None = None
+    auto_size: Literal["none", "shape", "text"] | None = None
+
+
+class _PptxAddShape(_PptxFillLine, _PptxBox):
+    slide: _PptxSlide
+    kind: Literal[tuple(SHAPE_KINDS)]  # type: ignore[valid-type]
+    text: _PptxText | None = None
+
+
+class _PptxAddLine(_Params):
+    slide: _PptxSlide
+    x1: _PptxLength
+    y1: _PptxLength
+    x2: _PptxLength
+    y2: _PptxLength
+    color: _PptxColorOrNone | None = None
+    width: float | None = Field(default=None, ge=0, le=1584, description="Points.")
+
+
+class _PptxStyleShape(_PptxFillLine, _PptxShape):
+    pass
+
+
+class _PptxGeometry(_PptxShape):
+    left: _PptxLength | None = None
+    top: _PptxLength | None = None
+    width: _PptxLength | None = None
+    height: _PptxLength | None = None
+    rotation: float | None = Field(default=None, ge=-3600, le=3600, description="Degrees.")
+
+
+class _PptxZOrder(_PptxShape):
+    position: Literal["front", "back"] | Annotated[int, Field(ge=0)] = Field(
+        description='"front", "back" or a 0-based stacking position (0 = bottom).'
+    )
+
+
 # -- operation registry -----------------------------------------------------------------
 
 
@@ -1170,6 +1336,46 @@ _XLSX_OPERATIONS: tuple[tuple[str, str, type[BaseModel], _Apply], ...] = (
     ),
 )
 
+
+def _pptx_call(method: str) -> _Apply:
+    """Call ``PptxDocument.<method>`` with the given parameters (unset fields omitted).
+
+    The PPTX layer reports a missing shape, a shape without text or a layout without
+    the needed placeholder as a plain :class:`AnyDocError`; those become invalid
+    operations that name the failing step.
+    """
+    inner = _call(method)
+
+    def apply(doc: Document, params: BaseModel, ctx: _Context) -> None:
+        try:
+            inner(doc, params, ctx)
+        except AnyDocError as exc:
+            if type(exc) not in (AnyDocError, OperationNotSupportedError):
+                raise
+            raise ValueError(str(exc)) from exc
+
+    return apply
+
+
+_PPTX_OPERATIONS: tuple[tuple[str, str, type[BaseModel]], ...] = (
+    ("add_slide", "Add a slide from a layout, optionally with title/body/notes.", _PptxAddSlide),
+    ("delete_slide", "Delete a slide.", _PptxSlideIndex),
+    ("duplicate_slide", "Copy a slide (shapes, pictures, notes).", _PptxDuplicateSlide),
+    ("move_slide", "Move a slide to a new position.", _PptxMoveSlide),
+    ("reorder_slides", "Reorder all slides by a permutation.", _PptxReorderSlides),
+    ("set_notes", "Set or clear a slide's speaker notes.", _PptxNotes),
+    ("add_textbox", "Add a text box.", _PptxAddTextbox),
+    ("set_shape_text", "Replace the text of a shape.", _PptxSetText),
+    ("add_shape_paragraph", "Append a paragraph to a shape's text.", _PptxAddParagraph),
+    ("format_text", "Format a shape's text (font, alignment, anchor…).", _PptxFormatText),
+    ("add_shape", "Add a basic auto shape.", _PptxAddShape),
+    ("add_line", "Add a straight line.", _PptxAddLine),
+    ("style_shape", "Set a shape's fill and outline.", _PptxStyleShape),
+    ("set_geometry", "Move, resize or rotate a shape.", _PptxGeometry),
+    ("delete_shape", "Delete a shape.", _PptxShape),
+    ("set_z_order", "Bring a shape to front/back or a stacking position.", _PptxZOrder),
+)
+
 _REGISTRY: dict[str, dict[str, OperationSpec]] = {
     "pdf": {
         name: OperationSpec(name, "pdf", description, params, apply)
@@ -1182,6 +1388,10 @@ _REGISTRY: dict[str, dict[str, OperationSpec]] = {
     "xlsx": {
         name: OperationSpec(name, "xlsx", description, params, apply)
         for name, description, params, apply in _XLSX_OPERATIONS
+    },
+    "pptx": {
+        name: OperationSpec(name, "pptx", description, params, _pptx_call(name))
+        for name, description, params in _PPTX_OPERATIONS
     },
 }
 

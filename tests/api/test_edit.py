@@ -430,3 +430,82 @@ def test_edit_xlsx_invalid_400_keeps_document(client: TestClient) -> None:
         assert "operations[0]" in response.json()["error"]["message"]
     assert client.get(f"/docs/{doc_id}/download").content == before
     assert client.get(f"/docs/{doc_id}/history").json()["version"] == 0
+
+
+# -- PPTX (T103d) -----------------------------------------------------------------------
+
+
+def _pptx_titles(client: TestClient, doc_id: str) -> list[str]:
+    from pptx import Presentation
+
+    response = client.get(f"/docs/{doc_id}/download")
+    assert response.status_code == 200
+    prs = Presentation(io.BytesIO(response.content))
+    return [s.shapes.title.text if s.shapes.title is not None else "" for s in prs.slides]
+
+
+def test_operations_pptx(client: TestClient) -> None:
+    from tests.fixtures.generate import make_pptx
+
+    doc_id = _upload(client, "a.pptx", make_pptx())
+    body = client.get(f"/docs/{doc_id}/operations").json()
+    assert body["format"] == "pptx" and body["editable"] is True
+    assert body["count"] == 16
+    ops = {item["op"]: item for item in body["operations"]}
+    assert {"add_slide", "duplicate_slide", "set_notes", "add_textbox", "add_shape"} <= set(ops)
+    assert "kind" in ops["add_shape"]["params"]["required"]
+
+
+def test_edit_pptx_undo_redo_and_views(client: TestClient) -> None:
+    from tests.fixtures.generate import TITLE, make_pptx
+
+    doc_id = _upload(client, "簡報.pptx", make_pptx())
+    response = _edit(
+        client,
+        doc_id,
+        _op("add_slide", title="結論", body="謝謝", notes="收尾"),
+        _op("move_slide", index=2, to=0),
+        _op(
+            "add_textbox",
+            slide=0,
+            text="機密",
+            left="1cm",
+            top="1cm",
+            width="4cm",
+            height="1cm",
+            color="FF0000",
+        ),
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["version"] == 1
+    assert body["operations"] == ["add_slide", "move_slide", "add_textbox"]
+    assert _pptx_titles(client, doc_id) == ["結論", TITLE, "第二頁"]
+    text = client.get(f"/docs/{doc_id}/text", params={"format": "plain"}).text
+    assert "機密" in text and "謝謝" in text
+    assert len(client.get(f"/docs/{doc_id}/parts").json()["parts"]) == 3
+
+    assert client.post(f"/docs/{doc_id}/undo").status_code == 200
+    assert _pptx_titles(client, doc_id) == [TITLE, "第二頁"]
+    assert client.post(f"/docs/{doc_id}/redo").status_code == 200
+    assert _pptx_titles(client, doc_id)[0] == "結論"
+
+
+def test_edit_pptx_invalid_400_keeps_document(client: TestClient) -> None:
+    from tests.fixtures.generate import make_pptx
+
+    doc_id = _upload(client, "a.pptx", make_pptx())
+    before = client.get(f"/docs/{doc_id}/download").content
+    for ops in (
+        [_op("delete_slide", index=5)],
+        [_op("delete_shape", slide=0, shape_id=999)],
+        [_op("add_slide", layout="Blank", title="x")],
+        [_op("add_shape", slide=0, kind="oval", left="1km", top=0, width=1, height=1)],
+        [_op("set_cell", cell="A1", value=1)],
+    ):
+        response = _edit(client, doc_id, *ops)
+        assert response.status_code == 400, response.text
+        assert _code(response) == "invalid_operation"
+        assert "operations[0]" in response.json()["error"]["message"]
+    assert client.get(f"/docs/{doc_id}/download").content == before
+    assert client.get(f"/docs/{doc_id}/history").json()["version"] == 0
