@@ -51,6 +51,9 @@ from anydoc.formats.xlsx.edit import get_sheet
 
 __all__ = [
     "DEFAULT_MAX_HISTORY",
+    "MAX_DXF_EXPLODE",
+    "MAX_DXF_HANDLES",
+    "MAX_DXF_TEXT",
     "MAX_OPERATIONS",
     "MAX_PPTX_TEXT",
     "MAX_XLSX_CELLS",
@@ -939,6 +942,227 @@ class _PptxZOrder(_PptxShape):
     )
 
 
+# -- DXF parameters -------------------------------------------------------------------
+
+MAX_DXF_TEXT = 100_000
+"""Longest text (characters) one DXF operation may write into a TEXT/MTEXT/attribute."""
+
+MAX_DXF_HANDLES = 10_000
+"""Most entity handles (and polyline vertices) one DXF operation may name."""
+
+MAX_DXF_EXPLODE = 100_000
+"""Most entities one ``explode`` operation may create."""
+
+_DXF_MAX_COORD = 1e12
+_DXF_COLOR = r"^(#[0-9a-fA-F]{6}|[A-Za-z]{1,20}|[0-9]{1,3})$"
+
+_DxfCoord = Annotated[float, Field(allow_inf_nan=False, ge=-_DXF_MAX_COORD, le=_DXF_MAX_COORD)]
+_DxfPositive = Annotated[float, Field(allow_inf_nan=False, gt=0, le=_DXF_MAX_COORD)]
+_DxfAngle = Annotated[
+    float, Field(allow_inf_nan=False, ge=-36_000, le=36_000, description="Degrees.")
+]
+_DxfPoint = Annotated[
+    tuple[_DxfCoord, _DxfCoord] | tuple[_DxfCoord, _DxfCoord, _DxfCoord],
+    Field(description="[x, y] or [x, y, z] in drawing units."),
+]
+_DxfVertex = Annotated[
+    tuple[_DxfCoord, _DxfCoord] | tuple[_DxfCoord, _DxfCoord, _DxfCoord],
+    Field(description="[x, y] or [x, y, bulge]."),
+]
+_DxfName = Annotated[str, Field(min_length=1, max_length=255)]
+_DxfHandle = Annotated[str, Field(pattern=r"^[0-9A-Fa-f]{1,16}$", description="Entity handle.")]
+_DxfHandles = Annotated[list[_DxfHandle], Field(min_length=1, max_length=MAX_DXF_HANDLES)]
+_DxfLayerColor = int | Annotated[str, Field(pattern=_DXF_COLOR)]
+_DxfScale = Annotated[
+    _DxfCoord | tuple[_DxfCoord, _DxfCoord] | tuple[_DxfCoord, _DxfCoord, _DxfCoord],
+    Field(description="One factor or [sx, sy] / [sx, sy, sz]; negative mirrors, 0 is invalid."),
+]
+_DxfText = Annotated[str, Field(max_length=MAX_DXF_TEXT)]
+_DxfLine = Annotated[str, Field(max_length=MAX_DXF_TEXT, pattern=r"^[^\r\n]*$")]
+
+
+class _DxfLayerProps(_Params):
+    color: _DxfLayerColor | None = Field(
+        default=None, description="ACI 1-255, a colour name or `#RRGGBB` (R2004+)."
+    )
+    linetype: _DxfName | None = None
+    on: bool | None = None
+    frozen: bool | None = None
+    locked: bool | None = None
+
+
+class _DxfAddLayer(_DxfLayerProps):
+    name: _DxfName
+
+
+class _DxfSetLayer(_DxfLayerProps):
+    name: _DxfName
+
+
+class _DxfRename(_Params):
+    old: _DxfName
+    new: _DxfName
+
+
+class _DxfDeleteLayer(_Params):
+    name: _DxfName
+    move_to: _DxfName | None = Field(default=None, description="Layer receiving its entities.")
+    delete_entities: bool = False
+
+
+class _DxfLayerName(_Params):
+    name: _DxfName
+
+
+class _DxfStyle(_Params):
+    layer: _DxfName | None = Field(default=None, description="Default: the current layer.")
+    color: _DxfLayerColor | None = Field(
+        default=None, description='ACI 0-256, a colour name, "bylayer", "byblock" or `#RRGGBB`.'
+    )
+    linetype: _DxfName | None = None
+
+
+class _DxfTarget(_DxfStyle):
+    layout: _DxfName | None = Field(default=None, description='Layout name; default "Model".')
+    block: _DxfName | None = Field(default=None, description="Add to this block instead.")
+
+
+class _DxfAddLine(_DxfTarget):
+    start: _DxfPoint
+    end: _DxfPoint
+
+
+class _DxfAddCircle(_DxfTarget):
+    center: _DxfPoint
+    radius: _DxfPositive
+
+
+class _DxfAddArc(_DxfAddCircle):
+    start_angle: _DxfAngle
+    end_angle: _DxfAngle
+
+
+class _DxfAddPolyline(_DxfTarget):
+    points: list[_DxfVertex] = Field(min_length=2, max_length=MAX_DXF_HANDLES)
+    closed: bool = False
+
+
+class _DxfAddText(_DxfTarget):
+    text: _DxfLine
+    insert: _DxfPoint
+    height: _DxfPositive | None = None
+    rotation: _DxfAngle | None = None
+
+
+class _DxfAddMText(_DxfTarget):
+    text: _DxfText = Field(description="Newlines start new paragraphs.")
+    insert: _DxfPoint
+    height: _DxfPositive | None = None
+    width: _DxfPositive | None = Field(default=None, description="Wrapping width.")
+    rotation: _DxfAngle | None = None
+
+
+class _DxfModifyEntity(_DxfStyle):
+    handle: _DxfHandle
+    start: _DxfPoint | None = None
+    end: _DxfPoint | None = None
+    center: _DxfPoint | None = None
+    radius: _DxfPositive | None = None
+    start_angle: _DxfAngle | None = None
+    end_angle: _DxfAngle | None = None
+    points: Annotated[list[_DxfVertex], Field(min_length=2, max_length=MAX_DXF_HANDLES)] | None = (
+        None
+    )
+    closed: bool | None = None
+    text: _DxfText | None = None
+    insert: _DxfPoint | None = None
+    height: _DxfPositive | None = None
+    rotation: _DxfAngle | None = None
+    width: _DxfPositive | None = None
+
+
+class _DxfHandlesParams(_Params):
+    handles: _DxfHandles
+
+
+class _DxfMove(_DxfHandlesParams):
+    dx: _DxfCoord = 0.0
+    dy: _DxfCoord = 0.0
+    dz: _DxfCoord = 0.0
+
+
+class _DxfRotate(_DxfHandlesParams):
+    angle: _DxfAngle = Field(description="Degrees, counter-clockwise.")
+    base: _DxfPoint = (0.0, 0.0)
+
+
+class _DxfScaleEntities(_DxfHandlesParams):
+    factor: _DxfPositive
+    base: _DxfPoint = (0.0, 0.0)
+
+
+class _DxfCopy(_DxfMove):
+    layer: _DxfName | None = Field(default=None, description="Layer of the copies.")
+
+
+class _DxfDefineBlock(_Params):
+    name: _DxfName
+    base_point: _DxfPoint = (0.0, 0.0)
+    handles: _DxfHandles | None = Field(default=None, description="Entities forming the block.")
+    keep: bool = Field(default=False, description="Copy the entities instead of moving them.")
+    replace: bool = Field(default=False, description="Insert a reference in their place.")
+    description: _DxfLine = ""
+
+
+class _DxfAddAttdef(_Params):
+    block: _DxfName
+    tag: Annotated[str, Field(min_length=1, max_length=255, pattern=r"^\S+$")]
+    insert: _DxfPoint
+    default: _DxfLine = ""
+    prompt: _DxfLine = ""
+    height: _DxfPositive = 2.5
+    rotation: _DxfAngle = 0.0
+    invisible: bool = False
+    constant: bool = False
+    layer: _DxfName | None = None
+    color: _DxfLayerColor | None = None
+
+
+class _DxfDeleteBlock(_Params):
+    name: _DxfName
+    delete_references: bool = False
+
+
+_DxfAttributes = Annotated[dict[_DxfName, _DxfLine], Field(max_length=1000)]
+
+
+class _DxfInsertBlock(_DxfTarget):
+    name: _DxfName
+    insert: _DxfPoint
+    scale: _DxfScale = 1.0
+    rotation: _DxfAngle = 0.0
+    attributes: _DxfAttributes | None = Field(default=None, description="{tag: value}.")
+
+
+class _DxfSetAttributes(_Params):
+    handle: _DxfHandle
+    values: _DxfAttributes = Field(min_length=1, description="{tag: value}.")
+
+
+class _DxfModifyInsert(_Params):
+    handle: _DxfHandle
+    insert: _DxfPoint | None = None
+    scale: _DxfScale | None = None
+    rotation: _DxfAngle | None = None
+
+
+class _DxfExplode(_DxfHandlesParams):
+    attributes: Literal["text", "drop"] = Field(
+        default="text", description="Turn attribute values into TEXT, or drop them."
+    )
+    recursive: bool = Field(default=False, description="Also explode nested references.")
+
+
 # -- operation registry -----------------------------------------------------------------
 
 
@@ -1376,6 +1600,158 @@ _PPTX_OPERATIONS: tuple[tuple[str, str, type[BaseModel]], ...] = (
     ("set_z_order", "Bring a shape to front/back or a stacking position.", _PptxZOrder),
 )
 
+
+def _dxf_call(method: str) -> _Apply:
+    """Call ``DxfDocument.<method>`` with the given parameters (``None`` fields omitted).
+
+    The DXF layer reports bad names, handles and values as ``KeyError``/``ValueError``,
+    which :meth:`DocumentEditor._run` turns into invalid operations.
+    """
+
+    def apply(doc: Document, params: BaseModel, _: _Context) -> None:
+        getattr(doc, method)(**params.model_dump(exclude_none=True))
+
+    return apply
+
+
+def _dxf_explode_size(native: Any, name: str, recursive: bool, memo: dict[str, int]) -> int:
+    """Return how many entities exploding one reference to block ``name`` creates."""
+    key = name.lower()
+    if key in memo:
+        return memo[key]
+    memo[key] = MAX_DXF_EXPLODE + 1  # a block that (indirectly) contains itself is unbounded
+    block = native.blocks.get(name)
+    total = 0
+    for entity in block if block is not None else ():
+        kind = entity.dxftype()
+        if kind == "ATTDEF":
+            continue
+        if kind == "INSERT":
+            count = max(1, int(entity.mcount))
+            if recursive:
+                nested = _dxf_explode_size(native, str(entity.dxf.get("name", "")), True, memo)
+                total += count * (nested + len(entity.attribs))
+            else:
+                total += count
+        else:
+            total += 1
+        if total > MAX_DXF_EXPLODE:
+            break
+    memo[key] = total
+    return total
+
+
+def _dxf_explode(doc: Document, params: BaseModel, ctx: _Context) -> None:
+    """Explode block references after checking that the result stays within limits."""
+    assert isinstance(params, _DxfExplode)
+    native = doc.native  # type: ignore[attr-defined]
+    memo: dict[str, int] = {}
+    total = 0
+    for handle in params.handles:
+        entity = native.entitydb.get(handle.upper())
+        if entity is None or entity.dxftype() != "INSERT":
+            continue  # reported by the DXF layer with a precise message
+        name = str(entity.dxf.get("name", ""))
+        try:
+            size = _dxf_explode_size(native, name, params.recursive, memo)
+        except RecursionError:
+            raise ValueError("block references are nested too deeply to explode") from None
+        total += max(1, int(entity.mcount)) * (size + len(entity.attribs))
+        if total > MAX_DXF_EXPLODE:
+            raise ValueError(f"exploding would create more than {MAX_DXF_EXPLODE} entities")
+    _dxf_call("explode")(doc, params, ctx)
+
+
+_DXF_OPERATIONS: tuple[tuple[str, str, type[BaseModel], _Apply], ...] = (
+    ("add_layer", "Create a layer.", _DxfAddLayer, _dxf_call("add_layer")),
+    ("set_layer", "Change layer colour, linetype or state.", _DxfSetLayer, _dxf_call("set_layer")),
+    (
+        "rename_layer",
+        "Rename a layer (entities follow).",
+        _DxfRename,
+        _dxf_call("rename_layer"),
+    ),
+    (
+        "delete_layer",
+        "Delete a layer, moving or deleting its entities.",
+        _DxfDeleteLayer,
+        _dxf_call("delete_layer"),
+    ),
+    ("purge_layers", "Delete every unused layer.", _NoParams, _dxf_call("purge_layers")),
+    (
+        "set_current_layer",
+        "Make a layer the current layer.",
+        _DxfLayerName,
+        _dxf_call("set_current_layer"),
+    ),
+    ("add_line", "Add a LINE.", _DxfAddLine, _dxf_call("add_line")),
+    ("add_circle", "Add a CIRCLE.", _DxfAddCircle, _dxf_call("add_circle")),
+    ("add_arc", "Add a counter-clockwise ARC.", _DxfAddArc, _dxf_call("add_arc")),
+    ("add_polyline", "Add an LWPOLYLINE (R2000+).", _DxfAddPolyline, _dxf_call("add_polyline")),
+    ("add_text", "Add a single-line TEXT.", _DxfAddText, _dxf_call("add_text")),
+    ("add_mtext", "Add a multi-line MTEXT (R2000+).", _DxfAddMText, _dxf_call("add_mtext")),
+    (
+        "modify_entity",
+        "Change an entity's layer, colour, linetype or geometry.",
+        _DxfModifyEntity,
+        _dxf_call("modify_entity"),
+    ),
+    ("delete_entities", "Delete entities.", _DxfHandlesParams, _dxf_call("delete_entities")),
+    ("move_entities", "Translate entities.", _DxfMove, _dxf_call("move_entities")),
+    ("rotate_entities", "Rotate entities about a point.", _DxfRotate, _dxf_call("rotate_entities")),
+    (
+        "scale_entities",
+        "Scale entities uniformly about a point.",
+        _DxfScaleEntities,
+        _dxf_call("scale_entities"),
+    ),
+    ("copy_entities", "Copy entities with an offset.", _DxfCopy, _dxf_call("copy_entities")),
+    (
+        "define_block",
+        "Create a block, optionally from entities.",
+        _DxfDefineBlock,
+        _dxf_call("define_block"),
+    ),
+    (
+        "add_attdef",
+        "Add an attribute definition to a block.",
+        _DxfAddAttdef,
+        _dxf_call("add_attdef"),
+    ),
+    (
+        "rename_block",
+        "Rename a block (references follow).",
+        _DxfRename,
+        _dxf_call("rename_block"),
+    ),
+    (
+        "delete_block",
+        "Delete a block, optionally with its references.",
+        _DxfDeleteBlock,
+        _dxf_call("delete_block"),
+    ),
+    ("purge_blocks", "Delete every unreferenced block.", _NoParams, _dxf_call("purge_blocks")),
+    (
+        "insert_block",
+        "Insert a block reference with attribute values.",
+        _DxfInsertBlock,
+        _dxf_call("insert_block"),
+    ),
+    (
+        "set_attributes",
+        "Set attribute values of a block reference.",
+        _DxfSetAttributes,
+        _dxf_call("set_attributes"),
+    ),
+    (
+        "modify_insert",
+        "Move, scale or rotate a block reference.",
+        _DxfModifyInsert,
+        _dxf_call("modify_insert"),
+    ),
+    ("explode", "Explode block references into their entities.", _DxfExplode, _dxf_explode),
+)
+
 _REGISTRY: dict[str, dict[str, OperationSpec]] = {
     "pdf": {
         name: OperationSpec(name, "pdf", description, params, apply)
@@ -1392,6 +1768,10 @@ _REGISTRY: dict[str, dict[str, OperationSpec]] = {
     "pptx": {
         name: OperationSpec(name, "pptx", description, params, _pptx_call(name))
         for name, description, params in _PPTX_OPERATIONS
+    },
+    "dxf": {
+        name: OperationSpec(name, "dxf", description, params, apply)
+        for name, description, params, apply in _DXF_OPERATIONS
     },
 }
 

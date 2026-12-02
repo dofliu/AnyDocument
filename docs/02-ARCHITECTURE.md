@@ -150,4 +150,8 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   `history.json` 記錄 undo/redo 堆疊（版本號不重複使用、新編輯清除 redo、保留 `ANYDOC_MAX_HISTORY` 步，預設 20）。
   結果寫入暫存檔後以 `os.replace` 原子替換並保證 mtime 改變，使渲染/轉換快取與 ETag 失效；編輯結果亦受單檔大小上限約束（413）。
   可編輯格式：PDF（18 種操作）、DOCX（34 種：段落/標題/清單/分頁、尋找取代、表格、頁面設定/頁首頁尾/頁碼、目錄、
-  追蹤修訂接受/拒絕、註解、文件屬性；越界索引一律回 `invalid_operation`；需伺服器端檔案來源的 `add_image` 不開放）。
+  追蹤修訂接受/拒絕、註解、文件屬性；越界索引一律回 `invalid_operation`；需伺服器端檔案來源的 `add_image` 不開放）、
+  XLSX（36 種，單一操作上限 `MAX_XLSX_CELLS`）、PPTX（16 種）、DXF（27 種：圖層新增/修改/更名/刪除/清除/目前圖層、
+  LINE/CIRCLE/ARC/LWPOLYLINE/TEXT/MTEXT 新增、圖元修改/刪除/移動/旋轉/縮放/複製、圖塊定義/屬性定義/更名/刪除/清除/插入/
+  屬性值/插入點變換/分解；座標須有限且 |值| ≤ 1e12、單一操作 handle/頂點 ≤ `MAX_DXF_HANDLES`（10,000）、文字 ≤ `MAX_DXF_TEXT`、
+  `explode` 先估算產生圖元數，超過 `MAX_DXF_EXPLODE`（100,000）或巢狀過深即拒絕）。DWG 工作階段不可編輯（需先轉 DXF）。

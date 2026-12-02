@@ -34,7 +34,7 @@ def _edit(client: TestClient, doc_id: str, *ops: dict[str, Any]) -> Any:
     return client.post(f"/docs/{doc_id}/edit", json={"operations": list(ops)})
 
 
-def _op(name: str, **params: Any) -> dict[str, Any]:
+def _op(name: str, /, **params: Any) -> dict[str, Any]:
     return {"op": name, "params": params}
 
 
@@ -502,6 +502,77 @@ def test_edit_pptx_invalid_400_keeps_document(client: TestClient) -> None:
         [_op("add_slide", layout="Blank", title="x")],
         [_op("add_shape", slide=0, kind="oval", left="1km", top=0, width=1, height=1)],
         [_op("set_cell", cell="A1", value=1)],
+    ):
+        response = _edit(client, doc_id, *ops)
+        assert response.status_code == 400, response.text
+        assert _code(response) == "invalid_operation"
+        assert "operations[0]" in response.json()["error"]["message"]
+    assert client.get(f"/docs/{doc_id}/download").content == before
+    assert client.get(f"/docs/{doc_id}/history").json()["version"] == 0
+
+
+def _dxf_doc(client: TestClient, doc_id: str) -> Any:
+    from anydoc.formats.dxf import DxfHandler
+
+    response = client.get(f"/docs/{doc_id}/download")
+    assert response.status_code == 200
+    return DxfHandler().open(response.content)
+
+
+def test_operations_dxf(client: TestClient) -> None:
+    from tests.fixtures.generate import make_dxf
+
+    doc_id = _upload(client, "a.dxf", make_dxf())
+    body = client.get(f"/docs/{doc_id}/operations").json()
+    assert body["format"] == "dxf" and body["editable"] is True
+    assert body["count"] == 27
+    ops = {item["op"]: item for item in body["operations"]}
+    assert {"add_layer", "add_line", "move_entities", "insert_block", "explode"} <= set(ops)
+    assert set(ops["insert_block"]["params"]["required"]) == {"name", "insert"}
+
+
+def test_edit_dxf_undo_redo_and_views(client: TestClient) -> None:
+    from tests.fixtures.generate import make_dxf
+
+    doc_id = _upload(client, "平面圖.dxf", make_dxf())
+    svg_before = client.get(f"/docs/{doc_id}/render/0", params={"format": "svg"})
+    assert svg_before.status_code == 200
+    response = _edit(
+        client,
+        doc_id,
+        _op("add_layer", name="家具", color="blue"),
+        _op("add_text", text="會議室", insert=[0, 80], height=6, layer="家具"),
+        _op("define_block", name="椅"),
+        _op("add_circle", center=[0, 0], radius=2, block="椅"),
+        _op("insert_block", name="椅", insert=[40, 40], layer="家具"),
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["version"] == 1
+    assert body["operations"][0] == "add_layer" and len(body["operations"]) == 5
+    assert "會議室" in client.get(f"/docs/{doc_id}/text", params={"format": "plain"}).text
+    doc = _dxf_doc(client, doc_id)
+    assert len(doc.inserts(name="椅")) == 1
+    svg_after = client.get(f"/docs/{doc_id}/render/0", params={"format": "svg"})
+    assert svg_after.status_code == 200 and svg_after.content != svg_before.content
+
+    assert client.post(f"/docs/{doc_id}/undo").status_code == 200
+    assert "家具" not in {layer.name for layer in _dxf_doc(client, doc_id).layers()}
+    assert client.post(f"/docs/{doc_id}/redo").status_code == 200
+    assert "家具" in {layer.name for layer in _dxf_doc(client, doc_id).layers()}
+
+
+def test_edit_dxf_invalid_400_keeps_document(client: TestClient) -> None:
+    from tests.fixtures.generate import make_dxf
+
+    doc_id = _upload(client, "a.dxf", make_dxf())
+    before = client.get(f"/docs/{doc_id}/download").content
+    for ops in (
+        [_op("delete_entities", handles=["FFFFF"])],
+        [_op("add_layer", name="牆")],
+        [_op("add_circle", center=[0, 0], radius=-1)],
+        [_op("insert_block", name="無", insert=[0, 0])],
+        [_op("add_slide")],
     ):
         response = _edit(client, doc_id, *ops)
         assert response.status_code == 400, response.text
