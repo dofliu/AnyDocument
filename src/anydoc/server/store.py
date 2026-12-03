@@ -26,6 +26,7 @@ from typing import Any, BinaryIO
 
 from anydoc.core.detect import detect
 from anydoc.core.errors import AnyDocError, SecurityLimitError, UnsupportedFormatError
+from anydoc.core.security import UploadPolicy, secure_file
 
 __all__ = [
     "DocumentRecord",
@@ -85,6 +86,8 @@ class DocumentRecord:
     """An uploaded document held by the server.
 
     Times are POSIX timestamps (seconds); ``expires`` moves forward on each access.
+    ``macros_removed`` lists the macro parts stripped on upload and ``macros`` the
+    macro content still present (see :class:`~anydoc.core.security.UploadPolicy`).
     """
 
     id: str
@@ -96,6 +99,8 @@ class DocumentRecord:
     accessed: float
     expires: float
     path: Path
+    macros_removed: tuple[str, ...] = ()
+    macros: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable dict (times as ISO 8601 UTC, without ``path``)."""
@@ -108,6 +113,8 @@ class DocumentRecord:
             "created": _iso(self.created),
             "accessed": _iso(self.accessed),
             "expires": _iso(self.expires),
+            "macros_removed": list(self.macros_removed),
+            "macros": list(self.macros),
         }
 
 
@@ -124,6 +131,8 @@ class SessionStore:
         ttl: Seconds a session lives after its last access.
         max_bytes: Largest accepted document; larger uploads raise
             :class:`~anydoc.core.errors.SecurityLimitError`.
+        policy: Security policy applied to every new document (ZIP limits, macro
+            stripping, declared type check); defaults to ``UploadPolicy()``.
         clock: Function returning the current POSIX time (injectable for tests).
     """
 
@@ -133,6 +142,7 @@ class SessionStore:
         *,
         ttl: float = 3600.0,
         max_bytes: int = 200 * 1024 * 1024,
+        policy: UploadPolicy | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         if ttl <= 0:
@@ -141,6 +151,7 @@ class SessionStore:
             raise ValueError("max_bytes must be positive")
         self.ttl = ttl
         self.max_bytes = max_bytes
+        self.policy = policy or UploadPolicy()
         self._clock = clock
         self._lock = threading.RLock()
         self._owns_root = root is None
@@ -154,16 +165,29 @@ class SessionStore:
     # -- creation ---------------------------------------------------------------------
 
     def create(
-        self, filename: str | None, data: bytes | BinaryIO | Iterable[bytes]
+        self,
+        filename: str | None,
+        data: bytes | BinaryIO | Iterable[bytes],
+        *,
+        content_type: str | None = None,
     ) -> DocumentRecord:
         """Store an uploaded document and return its record.
 
         ``data`` may be bytes, a binary file object or an iterable of byte chunks; it
-        is copied in chunks and never held in memory as a whole.
+        is copied in chunks and never held in memory as a whole. The store's
+        :attr:`policy` is then applied: ``content_type`` (the MIME type the client
+        declared, if any) and the file name must agree with the detected format, ZIP
+        containers must stay within the limits, and macros are stripped (a
+        macro-enabled extension such as ``.docm`` becomes ``.docx``) or rejected.
 
         Raises:
-            SecurityLimitError: if the document is larger than ``max_bytes``.
-            UnsupportedFormatError: if the content is empty or of an unknown format.
+            SecurityLimitError: if the document is larger than ``max_bytes``, is a ZIP
+                bomb (:class:`~anydoc.core.errors.ZipBombError`) or has macros the
+                policy refuses (:class:`~anydoc.core.errors.MacroRejectedError`).
+            UnsupportedFormatError: if the content is empty or of an unknown format,
+                or contradicts its name/declared type
+                (:class:`~anydoc.core.errors.FormatMismatchError`).
+            CorruptFileError: if a ZIP container is unreadable.
         """
         self._check_open()
         doc_id = uuid.uuid4().hex
@@ -176,6 +200,19 @@ class SessionStore:
             if size == 0:
                 raise UnsupportedFormatError(f"Empty file: {name}")
             detection = detect(target)
+            report = secure_file(
+                target,
+                detection.format,
+                self.policy,
+                filename=name,
+                content_type=content_type,
+            )
+            new_name = sanitize_filename(report.filename)
+            if new_name != name:
+                target = target.rename(folder / new_name)
+                name = new_name
+            if report.macros_removed:
+                size = target.stat().st_size
             now = self._clock()
             record = DocumentRecord(
                 id=doc_id,
@@ -187,6 +224,8 @@ class SessionStore:
                 accessed=now,
                 expires=now + self.ttl,
                 path=target,
+                macros_removed=report.macros_removed,
+                macros=report.macros,
             )
             with self._lock:
                 self._write_meta(record)
@@ -350,8 +389,10 @@ class SessionStore:
                 accessed=float(raw["accessed"]),
                 expires=float(raw["expires"]),
                 path=path,
+                macros_removed=tuple(str(n) for n in raw.get("macros_removed", ())),
+                macros=tuple(str(n) for n in raw.get("macros", ())),
             )
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
 
     def _write_meta(self, record: DocumentRecord) -> None:
@@ -364,6 +405,8 @@ class SessionStore:
             "created": record.created,
             "accessed": record.accessed,
             "expires": record.expires,
+            "macros_removed": list(record.macros_removed),
+            "macros": list(record.macros),
         }
         tmp = folder / f".{_META_NAME}.{uuid.uuid4().hex}.tmp"
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")

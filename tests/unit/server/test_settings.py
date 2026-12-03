@@ -75,3 +75,62 @@ def test_max_history_default_and_env() -> None:
         ServerSettings.from_env({"ANYDOC_MAX_HISTORY": "0"})
     with pytest.raises(ValueError):
         ServerSettings(max_history=0)
+
+
+# -- upload security (T104a) ------------------------------------------------------------
+
+
+def test_security_defaults_follow_architecture() -> None:
+    settings = ServerSettings()
+    assert settings.zip_max_ratio == 100
+    assert settings.zip_max_total_bytes == 1024 * 1024 * 1024
+    assert settings.zip_max_entries == 10_000
+    assert settings.macro_policy == "strip"
+    assert settings.check_type is True
+    policy = settings.upload_policy()
+    assert policy.zip_limits is not None
+    assert policy.zip_limits.max_ratio == 100
+    assert policy.macro_policy == "strip"
+    assert policy.check_type is True
+
+
+def test_security_from_env() -> None:
+    settings = ServerSettings.from_env(
+        {
+            "ANYDOC_ZIP_MAX_RATIO": "50",
+            "ANYDOC_ZIP_MAX_TOTAL_MB": "1.5",
+            "ANYDOC_ZIP_MAX_ENTRIES": "20",
+            "ANYDOC_MACRO_POLICY": " Reject ",
+            "ANYDOC_CHECK_TYPE": "off",
+        }
+    )
+    assert settings.zip_max_ratio == 50
+    assert settings.zip_max_total_bytes == int(1.5 * 1024 * 1024)
+    assert settings.zip_max_entries == 20
+    assert settings.macro_policy == "reject"
+    assert settings.check_type is False
+    policy = settings.upload_policy()
+    assert policy.zip_limits is not None and policy.zip_limits.max_entries == 20
+    assert ServerSettings.from_env({"ANYDOC_CHECK_TYPE": "yes"}).check_type is True
+    assert ServerSettings.from_env({"ANYDOC_MACRO_POLICY": "keep"}).macro_policy == "keep"
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ANYDOC_MACRO_POLICY", "run"),
+        ("ANYDOC_CHECK_TYPE", "maybe"),
+        ("ANYDOC_ZIP_MAX_RATIO", "x"),
+        ("ANYDOC_ZIP_MAX_RATIO", "0.5"),
+        ("ANYDOC_ZIP_MAX_ENTRIES", "0"),
+        ("ANYDOC_ZIP_MAX_TOTAL_MB", "0"),
+    ],
+)
+def test_security_from_env_invalid(name: str, value: str) -> None:
+    with pytest.raises(ValueError):
+        ServerSettings.from_env({name: value})
+
+
+def test_security_invalid_macro_policy_direct() -> None:
+    with pytest.raises(ValueError):
+        ServerSettings(macro_policy="run")  # type: ignore[arg-type]

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,9 +30,12 @@ from anydoc.core.errors import (
     AnyDocError,
     CorruptFileError,
     ExternalToolMissingError,
+    FormatMismatchError,
+    MacroRejectedError,
     OperationNotSupportedError,
     SecurityLimitError,
     UnsupportedFormatError,
+    ZipBombError,
 )
 from anydoc.core.registry import registry
 from anydoc.server.conversions import (
@@ -79,9 +83,12 @@ _ERROR_STATUS: tuple[tuple[type[AnyDocError], int, str], ...] = (
     (NothingToUndoError, 409, "nothing_to_undo"),
     (NothingToRedoError, 409, "nothing_to_redo"),
     (ConversionPathError, 422, "no_conversion_path"),
+    (FormatMismatchError, 415, "format_mismatch"),
     (UnsupportedFormatError, 415, "unsupported_format"),
     (CorruptFileError, 422, "corrupt_file"),
     (ExternalToolMissingError, 501, "external_tool_missing"),
+    (ZipBombError, 413, "zip_bomb"),
+    (MacroRejectedError, 422, "macros_not_allowed"),
     (SecurityLimitError, 413, "too_large"),
     (OperationNotSupportedError, 400, "operation_not_supported"),
 )
@@ -126,6 +133,13 @@ class DocumentInfo(BaseModel):
     created: str = Field(description="Upload time (ISO 8601, UTC).")
     accessed: str = Field(description="Last access time (ISO 8601, UTC).")
     expires: str = Field(description="Expiry time; renewed on each access.")
+    macros_removed: list[str] = Field(
+        default_factory=list, description="Macro parts removed from the upload."
+    )
+    macros: list[str] = Field(
+        default_factory=list,
+        description="Macro content still present (not removable, or kept by policy).",
+    )
     download_url: str
 
 
@@ -423,7 +437,12 @@ def create_app(
     cfg = settings or ServerSettings.from_env()
     owns_store = store is None
     sessions = (
-        SessionStore(cfg.storage_dir, ttl=cfg.session_ttl, max_bytes=cfg.max_upload_bytes)
+        SessionStore(
+            cfg.storage_dir,
+            ttl=cfg.session_ttl,
+            max_bytes=cfg.max_upload_bytes,
+            policy=cfg.upload_policy(),
+        )
         if store is None
         else store
     )
@@ -513,14 +532,18 @@ def create_app(
         response_model=DocumentInfo,
         status_code=201,
         tags=["documents"],
-        responses=_errors(400, 413, 415),
+        responses=_errors(400, 413, 415, 422),
         openapi_extra=_UPLOAD_SCHEMA,
     )
     async def upload(request: Request, response: Response) -> DocumentInfo:
         """Upload a document (multipart field ``file``) and open a session for it.
 
         The format is detected from the content. Uploads larger than the configured
-        limit are rejected with 413, empty or unrecognised files with 415.
+        limit (413 ``too_large``) or ZIP bombs (413 ``zip_bomb``) are rejected; so are
+        empty or unrecognised files (415 ``unsupported_format``) and files whose name
+        or declared MIME type contradicts the content (415 ``format_mismatch``).
+        Macros are stripped (``macros_removed``) or, with the ``reject`` policy,
+        refused (422 ``macros_not_allowed``).
         """
         too_large = HTTPException(
             413,
@@ -542,7 +565,12 @@ def create_app(
             if not isinstance(upload_file, UploadFile):
                 raise HTTPException(400, "Missing multipart field 'file'")
             record = await run_in_threadpool(
-                sessions.create, upload_file.filename, upload_file.file
+                functools.partial(
+                    sessions.create,
+                    upload_file.filename,
+                    upload_file.file,
+                    content_type=upload_file.content_type,
+                )
             )
         finally:
             await form.close()

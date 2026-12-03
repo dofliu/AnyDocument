@@ -145,7 +145,7 @@ Microsoft Office、Acrobat、AutoCAD 各自累積了數十年、數千項功能�
 | 統一文字擷取 | P0 | ✅ | T030 |
 | 轉換圖 / 任意轉換 | P0 | 🟨 | T031（引擎完成）、T032（Office/ODF→PDF）、T033（PDF↔影像）、T034（DOCX↔Markdown/HTML）、T035（XLSX/CSV/TSV/JSON）、T037（影像直接互轉） |
 | 縮圖 | P1 | ✅ | T036 |
-| REST API 服務 | P1 | 🟨 | T100（骨架：健康檢查/上傳/工作階段/下載/OpenAPI 完成）、T101（檢視：info/parts/text/render 完成）、T102（轉換：conversions 清單、GET 下載/POST 另開工作階段完成）、T103a（編輯：操作 JSON + undo/redo 版本快照，PDF 操作完成）、T103b（DOCX 34 種編輯操作完成）、T103c（XLSX 36 種編輯操作完成）、T103d（PPTX 16 種編輯操作完成）、T103e（DXF 27 種編輯操作完成，編輯端點 T103 全部完成）、T104 |
+| REST API 服務 | P1 | 🟨 | T100（骨架：健康檢查/上傳/工作階段/下載/OpenAPI 完成）、T101（檢視：info/parts/text/render 完成）、T102（轉換：conversions 清單、GET 下載/POST 另開工作階段完成）、T103a（編輯：操作 JSON + undo/redo 版本快照，PDF 操作完成）、T103b（DOCX 34 種編輯操作完成）、T103c（XLSX 36 種編輯操作完成）、T103d（PPTX 16 種編輯操作完成）、T103e（DXF 27 種編輯操作完成，編輯端點 T103 全部完成）、T104a（上傳安全：ZIP bomb 防護、巨集剝除、MIME 驗證完成）、T104b–c（資源上限/速率限制、API 驗證） |
 | 全文搜尋 | P2 | ⬜ | T090 |
 | 文件比較 (diff) | P2 | ⬜ | T091 |
 | 批次管線（YAML 定義） | P1 | ⬜ | T093 |

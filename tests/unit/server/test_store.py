@@ -107,9 +107,9 @@ def test_create_accepts_file_objects_and_chunks(store: SessionStore) -> None:
 
 
 def test_create_detects_by_content_not_extension(store: SessionStore) -> None:
-    record = store.create("data.pdf", b'{"a": 1}')
+    record = store.create("data.txt", b'{"a": 1}')
     assert record.format == "json"
-    assert record.filename == "data.pdf"
+    assert record.filename == "data.txt"
 
 
 def test_create_sanitises_traversal(store: SessionStore) -> None:
@@ -351,3 +351,73 @@ def test_refresh_records_new_size(store: SessionStore, clock: Clock) -> None:
 def test_refresh_missing_session(store: SessionStore) -> None:
     with pytest.raises(SessionNotFoundError):
         store.refresh("0" * 32)
+
+
+# -- upload security (T104a) ------------------------------------------------------------
+
+
+def test_create_strips_macros_and_renames(tmp_path: Path) -> None:
+    from tests.fixtures.macros import make_macro_ooxml
+
+    store = SessionStore(tmp_path / "sec", ttl=10)
+    data = make_macro_ooxml("docx")
+    record = store.create("巨集.docm", data)
+    assert record.filename == "巨集.docx"
+    assert record.path.name == "巨集.docx"
+    assert record.format == "docx"
+    assert "word/vbaProject.bin" in record.macros_removed
+    assert record.macros == ()
+    assert record.size == record.path.stat().st_size < len(data)
+    assert not (record.path.parent / "巨集.docm").exists()
+    assert record.to_dict()["macros_removed"] == list(record.macros_removed)
+    # The record survives a reload from meta.json.
+    again = SessionStore(tmp_path / "sec", ttl=10).get(record.id)
+    assert again.macros_removed == record.macros_removed
+    assert again.filename == "巨集.docx"
+
+
+def test_create_reject_and_keep_policies(tmp_path: Path) -> None:
+    from anydoc.core.errors import MacroRejectedError
+    from anydoc.core.security import UploadPolicy
+    from tests.fixtures.macros import make_macro_ooxml, make_ole_doc
+
+    data = make_macro_ooxml("xlsx")
+    strict = SessionStore(tmp_path / "r", policy=UploadPolicy(macro_policy="reject"))
+    with pytest.raises(MacroRejectedError):
+        strict.create("a.xlsm", data)
+    assert list(strict.root.iterdir()) == []
+    keep = SessionStore(tmp_path / "k", policy=UploadPolicy(macro_policy="keep"))
+    record = keep.create("a.xlsm", data)
+    assert record.filename == "a.xlsm"
+    assert "xl/vbaProject.bin" in record.macros
+    assert record.path.read_bytes() == data
+    # Legacy OLE macros cannot be stripped; they are reported.
+    ole = SessionStore(tmp_path / "o").create("old.doc", make_ole_doc())
+    assert ole.macros == ("_VBA_PROJECT",)
+    assert ole.macros_removed == ()
+
+
+def test_create_rejects_zip_bomb_and_mismatch(tmp_path: Path) -> None:
+    from anydoc.core.errors import FormatMismatchError, ZipBombError
+    from tests.fixtures.generate import make_png
+    from tests.fixtures.macros import make_zip_bomb
+
+    store = SessionStore(tmp_path / "z")
+    with pytest.raises(ZipBombError):
+        store.create("a.docx", make_zip_bomb(size=5 * 1024 * 1024))
+    with pytest.raises(FormatMismatchError):
+        store.create("a.pdf", make_png())
+    with pytest.raises(FormatMismatchError):
+        store.create("a.png", make_png(), content_type="application/pdf")
+    assert list(store.root.iterdir()) == []
+    assert store.create("a.png", make_png(), content_type="image/png").format == "png"
+
+
+def test_old_meta_without_macro_fields_still_loads(store: SessionStore) -> None:
+    record = store.create("a.txt", TEXT)
+    meta = record.path.parent / "meta.json"
+    raw = json.loads(meta.read_text(encoding="utf-8"))
+    del raw["macros_removed"], raw["macros"]
+    meta.write_text(json.dumps(raw), encoding="utf-8")
+    again = store.get(record.id)
+    assert again.macros_removed == () and again.macros == ()

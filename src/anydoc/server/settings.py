@@ -7,16 +7,30 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from anydoc.core.security import MacroPolicy, UploadPolicy, ZipLimits
+
 DEFAULT_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 DEFAULT_SESSION_TTL = 3600.0
 DEFAULT_CLEANUP_INTERVAL = 60.0
 DEFAULT_MAX_HISTORY = 20
+DEFAULT_ZIP_MAX_RATIO = 100.0
+DEFAULT_ZIP_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+DEFAULT_ZIP_MAX_ENTRIES = 10_000
+DEFAULT_MACRO_POLICY: MacroPolicy = "strip"
 
 ENV_STORAGE_DIR = "ANYDOC_STORAGE_DIR"
 ENV_MAX_UPLOAD_MB = "ANYDOC_MAX_UPLOAD_MB"
 ENV_SESSION_TTL = "ANYDOC_SESSION_TTL"
 ENV_CLEANUP_INTERVAL = "ANYDOC_CLEANUP_INTERVAL"
 ENV_MAX_HISTORY = "ANYDOC_MAX_HISTORY"
+ENV_ZIP_MAX_RATIO = "ANYDOC_ZIP_MAX_RATIO"
+ENV_ZIP_MAX_TOTAL_MB = "ANYDOC_ZIP_MAX_TOTAL_MB"
+ENV_ZIP_MAX_ENTRIES = "ANYDOC_ZIP_MAX_ENTRIES"
+ENV_MACRO_POLICY = "ANYDOC_MACRO_POLICY"
+ENV_CHECK_TYPE = "ANYDOC_CHECK_TYPE"
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
 
 
 @dataclass(frozen=True)
@@ -32,6 +46,12 @@ class ServerSettings:
             ``0`` disables the background task (expired sessions are still
             removed lazily when they are accessed or listed).
         max_history: Undo steps kept per document (version snapshots).
+        zip_max_ratio: Largest compression ratio of ZIP based uploads (100:1).
+        zip_max_total_bytes: Largest uncompressed size of ZIP based uploads (1 GiB).
+        zip_max_entries: Largest number of entries of ZIP based uploads.
+        macro_policy: ``"strip"`` (remove macros, default), ``"reject"`` or ``"keep"``.
+        check_type: Reject uploads whose file name or declared MIME type contradicts
+            the detected format.
     """
 
     storage_dir: Path | None = None
@@ -39,6 +59,11 @@ class ServerSettings:
     session_ttl: float = DEFAULT_SESSION_TTL
     cleanup_interval: float = DEFAULT_CLEANUP_INTERVAL
     max_history: int = DEFAULT_MAX_HISTORY
+    zip_max_ratio: float = DEFAULT_ZIP_MAX_RATIO
+    zip_max_total_bytes: int = DEFAULT_ZIP_MAX_TOTAL_BYTES
+    zip_max_entries: int = DEFAULT_ZIP_MAX_ENTRIES
+    macro_policy: MacroPolicy = DEFAULT_MACRO_POLICY
+    check_type: bool = True
 
     def __post_init__(self) -> None:
         if self.max_upload_bytes <= 0:
@@ -49,6 +74,19 @@ class ServerSettings:
             raise ValueError("cleanup_interval must not be negative")
         if self.max_history < 1:
             raise ValueError("max_history must be at least 1")
+        self.upload_policy()  # validates the ZIP limits and the macro policy
+
+    def upload_policy(self) -> UploadPolicy:
+        """Return the upload security policy described by these settings."""
+        return UploadPolicy(
+            zip_limits=ZipLimits(
+                max_ratio=self.zip_max_ratio,
+                max_total_bytes=self.zip_max_total_bytes,
+                max_entries=self.zip_max_entries,
+            ),
+            macro_policy=self.macro_policy,
+            check_type=self.check_type,
+        )
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> ServerSettings:
@@ -56,7 +94,10 @@ class ServerSettings:
 
         ``ANYDOC_STORAGE_DIR`` (path), ``ANYDOC_MAX_UPLOAD_MB`` (megabytes, may be
         fractional), ``ANYDOC_SESSION_TTL`` and ``ANYDOC_CLEANUP_INTERVAL`` (seconds),
-        ``ANYDOC_MAX_HISTORY`` (undo steps).
+        ``ANYDOC_MAX_HISTORY`` (undo steps), ``ANYDOC_ZIP_MAX_RATIO``,
+        ``ANYDOC_ZIP_MAX_TOTAL_MB`` (megabytes), ``ANYDOC_ZIP_MAX_ENTRIES``,
+        ``ANYDOC_MACRO_POLICY`` (``strip``/``reject``/``keep``) and
+        ``ANYDOC_CHECK_TYPE`` (``true``/``false``).
         Unset or blank variables keep the defaults.
 
         Raises:
@@ -78,6 +119,15 @@ class ServerSettings:
         ttl = number(ENV_SESSION_TTL)
         interval = number(ENV_CLEANUP_INTERVAL)
         history = number(ENV_MAX_HISTORY)
+        ratio = number(ENV_ZIP_MAX_RATIO)
+        total_mb = number(ENV_ZIP_MAX_TOTAL_MB)
+        entries = number(ENV_ZIP_MAX_ENTRIES)
+        policy = env.get(ENV_MACRO_POLICY, "").strip().lower() or DEFAULT_MACRO_POLICY
+        if policy not in ("strip", "reject", "keep"):
+            raise ValueError(f"{ENV_MACRO_POLICY} must be strip, reject or keep, got {policy!r}")
+        check_raw = env.get(ENV_CHECK_TYPE, "").strip().lower()
+        if check_raw and check_raw not in _TRUE | _FALSE:
+            raise ValueError(f"{ENV_CHECK_TYPE} must be true or false, got {check_raw!r}")
         return cls(
             storage_dir=Path(storage) if storage else None,
             max_upload_bytes=(
@@ -86,4 +136,11 @@ class ServerSettings:
             session_ttl=DEFAULT_SESSION_TTL if ttl is None else ttl,
             cleanup_interval=DEFAULT_CLEANUP_INTERVAL if interval is None else interval,
             max_history=DEFAULT_MAX_HISTORY if history is None else int(history),
+            zip_max_ratio=DEFAULT_ZIP_MAX_RATIO if ratio is None else ratio,
+            zip_max_total_bytes=(
+                DEFAULT_ZIP_MAX_TOTAL_BYTES if total_mb is None else int(total_mb * 1024 * 1024)
+            ),
+            zip_max_entries=DEFAULT_ZIP_MAX_ENTRIES if entries is None else int(entries),
+            macro_policy=policy,  # type: ignore[arg-type]
+            check_type=check_raw not in _FALSE,
         )

@@ -13,6 +13,7 @@ dependencies = [
     "typer>=0.12",  # MIT
     "pyyaml>=6",  # MIT
     "defusedxml>=0.7",  # PSF
+    "lxml>=4.9",  # BSD-3-Clause (macro stripping of OOXML/ODF packages)
     "python-docx>=1.1",  # MIT
     "openpyxl>=3.1",  # MIT
     "python-pptx>=1.0",  # MIT
@@ -101,7 +102,7 @@ strict = true
 files = ["src"]
 
 [[tool.mypy.overrides]]
-module = ["pypdfium2", "pypdfium2.*", "reportlab", "reportlab.*"]
+module = ["pypdfium2", "pypdfium2.*", "reportlab", "reportlab.*", "lxml", "lxml.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

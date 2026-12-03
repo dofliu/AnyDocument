@@ -136,6 +136,13 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
 
 - 預設上限：單檔 200 MB、ZIP 解壓比 100:1、解壓總量 1 GB。
 - Office 檔可剝除 `vbaProject.bin`；不執行任何巨集。
+- `anydoc.core.security`（T104a）：`check_zip`（解壓比整體與單一項目，未壓縮 ≥ 1 MiB 才檢查比例；總量、項目數、`..`/絕對路徑；
+  串流解壓驗證 CRC）、`find_macros`/`strip_macros`（OOXML：VBA 專案/簽章/vbaData 與其 `.rels`、關聯、Content_Types 一併移除，
+  macroEnabled 內容類型轉為一般類型，`.docm`→`.docx` 等改名；ODF：`Basic/`、`Scripts/`、manifest 項目與 script 事件監聽；
+  OLE 的 `_VBA_PROJECT` 與 Excel 4.0 巨集工作表無法安全移除，只回報）、`check_declared_type`（副檔名/宣告 MIME 與偵測格式比對，
+  文字方言互混與常見合法情況放行）。伺服器上傳一律套用 `UploadPolicy`（`ANYDOC_ZIP_MAX_RATIO`、`ANYDOC_ZIP_MAX_TOTAL_MB`、
+  `ANYDOC_ZIP_MAX_ENTRIES`、`ANYDOC_MACRO_POLICY=strip|reject|keep`、`ANYDOC_CHECK_TYPE`），錯誤碼：413 `zip_bomb`、
+  422 `macros_not_allowed`、415 `format_mismatch`；`DocumentInfo` 以 `macros_removed`/`macros` 回報處理結果。
 - 伺服器上傳檔存放於隔離暫存目錄，逾時自動清除。
 - API 路由：文件集合為 `/docs`（`POST /docs` 上傳、`/docs/{id}`、`/docs/{id}/download`），因此互動式 API 文件改掛在
   `/api/docs`（Swagger）與 `/api/redoc`，OpenAPI 於 `/openapi.json`；錯誤一律回傳 `{"error": {"code", "message"}}`。

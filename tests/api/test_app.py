@@ -81,6 +81,8 @@ def test_upload_creates_session(client: TestClient, store: SessionStore, clock: 
         "created": "2023-11-14T22:13:20Z",
         "accessed": "2023-11-14T22:13:20Z",
         "expires": "2023-11-14T22:15:00Z",
+        "macros_removed": [],
+        "macros": [],
         "download_url": f"/docs/{body['id']}/download",
     }
     record = store.get(body["id"], touch=False)
@@ -90,7 +92,9 @@ def test_upload_creates_session(client: TestClient, store: SessionStore, clock: 
 
 
 def test_upload_detects_format_from_content(client: TestClient) -> None:
-    body = _upload(client, "actually-json.pdf", b'{"key": "\xe5\x80\xbc"}')
+    # The extension is only a hint (T104a: a binary-format extension holding text is
+    # rejected as a mismatch, see tests/api/test_security.py).
+    body = _upload(client, "actually-json.txt", b'{"key": "\xe5\x80\xbc"}')
     assert body["format"] == "json"
     assert body["mime"] == "application/json"
 
