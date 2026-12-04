@@ -51,9 +51,16 @@ def test_health(client: TestClient) -> None:
         "documents": 0,
         "max_upload_bytes": MAX_UPLOAD,
         "session_ttl_seconds": TTL,
+        "storage_bytes": 0,
+        "max_storage_bytes": 0,
+        "max_documents": 0,
+        "rate_limit_per_minute": 600.0,
+        "rate_limit_burst": 120,
     }
     _upload(client)
-    assert client.get("/health").json()["documents"] == 1
+    health = client.get("/health").json()
+    assert health["documents"] == 1
+    assert health["storage_bytes"] >= len(TEXT)
 
 
 def test_formats_lists_registered_handlers(client: TestClient) -> None:

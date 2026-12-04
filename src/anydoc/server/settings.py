@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -17,6 +18,10 @@ DEFAULT_ZIP_MAX_RATIO = 100.0
 DEFAULT_ZIP_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 DEFAULT_ZIP_MAX_ENTRIES = 10_000
 DEFAULT_MACRO_POLICY: MacroPolicy = "strip"
+DEFAULT_MAX_STORAGE_BYTES = 10 * 1024 * 1024 * 1024
+DEFAULT_MAX_SESSIONS = 1000
+DEFAULT_RATE_LIMIT = 600.0
+DEFAULT_RATE_BURST = 120
 
 ENV_STORAGE_DIR = "ANYDOC_STORAGE_DIR"
 ENV_MAX_UPLOAD_MB = "ANYDOC_MAX_UPLOAD_MB"
@@ -28,6 +33,10 @@ ENV_ZIP_MAX_TOTAL_MB = "ANYDOC_ZIP_MAX_TOTAL_MB"
 ENV_ZIP_MAX_ENTRIES = "ANYDOC_ZIP_MAX_ENTRIES"
 ENV_MACRO_POLICY = "ANYDOC_MACRO_POLICY"
 ENV_CHECK_TYPE = "ANYDOC_CHECK_TYPE"
+ENV_MAX_STORAGE_MB = "ANYDOC_MAX_STORAGE_MB"
+ENV_MAX_SESSIONS = "ANYDOC_MAX_SESSIONS"
+ENV_RATE_LIMIT = "ANYDOC_RATE_LIMIT"
+ENV_RATE_BURST = "ANYDOC_RATE_BURST"
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -52,6 +61,14 @@ class ServerSettings:
         macro_policy: ``"strip"`` (remove macros, default), ``"reject"`` or ``"keep"``.
         check_type: Reject uploads whose file name or declared MIME type contradicts
             the detected format.
+        max_storage_bytes: Storage quota of all sessions together (uploads, edit
+            snapshots, caches; default 10 GiB); ``0`` means unlimited. Uploads beyond
+            it are refused with 507.
+        max_sessions: Largest number of live sessions (default 1000); ``0`` means
+            unlimited. Uploads beyond it are refused with 429.
+        rate_limit: Sustained requests per minute allowed per client IP (default
+            600); ``0`` disables rate limiting. ``/health`` is never limited.
+        rate_burst: Requests a client may send at once (token bucket capacity).
     """
 
     storage_dir: Path | None = None
@@ -64,6 +81,10 @@ class ServerSettings:
     zip_max_entries: int = DEFAULT_ZIP_MAX_ENTRIES
     macro_policy: MacroPolicy = DEFAULT_MACRO_POLICY
     check_type: bool = True
+    max_storage_bytes: int = DEFAULT_MAX_STORAGE_BYTES
+    max_sessions: int = DEFAULT_MAX_SESSIONS
+    rate_limit: float = DEFAULT_RATE_LIMIT
+    rate_burst: int = DEFAULT_RATE_BURST
 
     def __post_init__(self) -> None:
         if self.max_upload_bytes <= 0:
@@ -74,6 +95,14 @@ class ServerSettings:
             raise ValueError("cleanup_interval must not be negative")
         if self.max_history < 1:
             raise ValueError("max_history must be at least 1")
+        if self.max_storage_bytes < 0:
+            raise ValueError("max_storage_bytes must not be negative")
+        if self.max_sessions < 0:
+            raise ValueError("max_sessions must not be negative")
+        if not (self.rate_limit >= 0 and math.isfinite(self.rate_limit)):
+            raise ValueError("rate_limit must be a non-negative finite number")
+        if self.rate_burst < 1:
+            raise ValueError("rate_burst must be at least 1")
         self.upload_policy()  # validates the ZIP limits and the macro policy
 
     def upload_policy(self) -> UploadPolicy:
@@ -97,7 +126,10 @@ class ServerSettings:
         ``ANYDOC_MAX_HISTORY`` (undo steps), ``ANYDOC_ZIP_MAX_RATIO``,
         ``ANYDOC_ZIP_MAX_TOTAL_MB`` (megabytes), ``ANYDOC_ZIP_MAX_ENTRIES``,
         ``ANYDOC_MACRO_POLICY`` (``strip``/``reject``/``keep``) and
-        ``ANYDOC_CHECK_TYPE`` (``true``/``false``).
+        ``ANYDOC_CHECK_TYPE`` (``true``/``false``), ``ANYDOC_MAX_STORAGE_MB``
+        (megabytes, ``0`` = unlimited), ``ANYDOC_MAX_SESSIONS`` (``0`` = unlimited),
+        ``ANYDOC_RATE_LIMIT`` (requests per minute per client, ``0`` = off) and
+        ``ANYDOC_RATE_BURST`` (requests at once).
         Unset or blank variables keep the defaults.
 
         Raises:
@@ -128,6 +160,10 @@ class ServerSettings:
         check_raw = env.get(ENV_CHECK_TYPE, "").strip().lower()
         if check_raw and check_raw not in _TRUE | _FALSE:
             raise ValueError(f"{ENV_CHECK_TYPE} must be true or false, got {check_raw!r}")
+        storage_mb = number(ENV_MAX_STORAGE_MB)
+        max_sessions = number(ENV_MAX_SESSIONS)
+        rate = number(ENV_RATE_LIMIT)
+        burst = number(ENV_RATE_BURST)
         return cls(
             storage_dir=Path(storage) if storage else None,
             max_upload_bytes=(
@@ -143,4 +179,10 @@ class ServerSettings:
             zip_max_entries=DEFAULT_ZIP_MAX_ENTRIES if entries is None else int(entries),
             macro_policy=policy,  # type: ignore[arg-type]
             check_type=check_raw not in _FALSE,
+            max_storage_bytes=(
+                DEFAULT_MAX_STORAGE_BYTES if storage_mb is None else int(storage_mb * 1024 * 1024)
+            ),
+            max_sessions=DEFAULT_MAX_SESSIONS if max_sessions is None else int(max_sessions),
+            rate_limit=DEFAULT_RATE_LIMIT if rate is None else rate,
+            rate_burst=DEFAULT_RATE_BURST if burst is None else int(burst),
         )

@@ -144,6 +144,13 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   `ANYDOC_ZIP_MAX_ENTRIES`、`ANYDOC_MACRO_POLICY=strip|reject|keep`、`ANYDOC_CHECK_TYPE`），錯誤碼：413 `zip_bomb`、
   422 `macros_not_allowed`、415 `format_mismatch`；`DocumentInfo` 以 `macros_removed`/`macros` 回報處理結果。
 - 伺服器上傳檔存放於隔離暫存目錄，逾時自動清除。
+- 資源上限（T104b）：`SessionStore` 的 `max_storage_bytes`（`ANYDOC_MAX_STORAGE_MB`，預設 10 GiB）以儲存目錄下所有檔案
+  （上傳、`.versions/` 快照、`.cache/`、上傳中檔案）計算用量，上傳串流寫入時超過剩餘配額即中止並清除，回 507 `insufficient_storage`；
+  轉換另開工作階段同樣受限，編輯前以 `ensure_capacity(檔案大小)` 確認快照放得下。`max_sessions`（`ANYDOC_MAX_SESSIONS`，預設 1000，
+  上傳中者計入）超過回 429 `too_many_sessions`，`Retry-After` 為最早工作階段到期秒數。`anydoc.server.limits.RateLimiter`
+  以連線端 IP 為鍵的 token bucket（`ANYDOC_RATE_LIMIT` 每分鐘次數，預設 600；`ANYDOC_RATE_BURST` 預設 120；不信任
+  `X-Forwarded-For`），由 ASGI `RateLimitMiddleware` 套用，超過回 429 `rate_limited` 與 `Retry-After`、`X-RateLimit-Limit`；
+  `/health` 不受限並回報 `storage_bytes`、`max_storage_bytes`、`max_documents`、`rate_limit_per_minute`、`rate_limit_burst`。三者設 0 皆停用。
 - API 路由：文件集合為 `/docs`（`POST /docs` 上傳、`/docs/{id}`、`/docs/{id}/download`），因此互動式 API 文件改掛在
   `/api/docs`（Swagger）與 `/api/redoc`，OpenAPI 於 `/openapi.json`；錯誤一律回傳 `{"error": {"code", "message"}}`。
   伺服器相依套件（FastAPI、Uvicorn、python-multipart）為選用 extra `server`。

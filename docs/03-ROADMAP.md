@@ -143,11 +143,12 @@
   - [x] **T103e DXF 編輯操作**：圖層管理、圖元新增/修改/刪除/變換、圖塊插入。相依：T103a, T082（27 種操作；`explode` 預估產生圖元數上限 100,000；DWG 工作階段不開放編輯；標註操作與圖元查詢端點見 T107）
 - [~] **T104 安全強化**：ZIP bomb、巨集剝除、MIME 驗證、速率限制；並加上儲存總量/工作階段數上限與 API 驗證（T100 骨架僅限制單檔大小、無驗證，預設只綁定 127.0.0.1）。相依：T100（工作量過大，由 T104a 執行時拆為 T104a–T104c）
   - [x] **T104a 上傳安全：ZIP bomb、巨集剝除、MIME 驗證**：`anydoc.core.security`（`check_zip` 解壓比/總量/項目數/路徑跳脫＋串流 CRC 驗證；`find_macros`/`strip_macros` 處理 OOXML VBA 與 ODF Basic/Scripts，OLE 與 XLM 巨集僅偵測回報；`check_declared_type` 副檔名與宣告 MIME 比對）；上傳流程套用 `UploadPolicy`（`ANYDOC_ZIP_MAX_*`、`ANYDOC_MACRO_POLICY=strip|reject|keep`、`ANYDOC_CHECK_TYPE`），回應新增 `macros_removed`/`macros`，錯誤碼 `zip_bomb`/`macros_not_allowed`/`format_mismatch`。相依：T100
-  - [ ] **T104b 資源上限與速率限制**：儲存總量上限、工作階段數上限（超過回 507/429）、每個用戶端（IP）的請求速率限制（token bucket，`Retry-After`），設定以 `ANYDOC_*` 環境變數提供，`/health` 顯示用量。相依：T104a
+  - [x] **T104b 資源上限與速率限制**：儲存總量上限、工作階段數上限（超過回 507/429）、每個用戶端（IP）的請求速率限制（token bucket，`Retry-After`），設定以 `ANYDOC_*` 環境變數提供，`/health` 顯示用量。相依：T104a（`anydoc.server.limits`；`ANYDOC_MAX_STORAGE_MB` 預設 10 GiB、`ANYDOC_MAX_SESSIONS` 預設 1000、`ANYDOC_RATE_LIMIT` 預設 600 次/分、`ANYDOC_RATE_BURST` 預設 120，皆可設 0 停用；錯誤碼 507 `insufficient_storage`、429 `too_many_sessions`/`rate_limited`）
   - [ ] **T104c API 驗證**：選用的 API 金鑰（`ANYDOC_API_KEYS`，`Authorization: Bearer` 或 `X-API-Key`），未設定時維持僅綁定 127.0.0.1 的開發模式；健康檢查與 OpenAPI 可設定是否公開；常數時間比對。相依：T104b
 - [ ] **T105 多部件轉換輸出**：`/docs/{id}/convert` 支援 `pages=`/`sheet=` 選擇與「全部」輸出（PDF→每頁影像、XLSX→每工作表 CSV）打包為 ZIP；目前只輸出第一頁/第一個工作表。相依：T102（由 T102 執行時新增）
 - [ ] **T106 PPTX 進階編輯操作**：將 T072–T073 既有 API 開放為編輯端點操作——表格（新增、儲存格/資料、列欄增刪、合併、格式）、圖表（新增、選項、資料更新）、投影片版面配置與背景、佈景主題色彩/字型、投影片尺寸。相依：T103d, T072, T073（由 T103d 執行時新增）
 - [ ] **T107 DXF 圖元查詢端點＋標註編輯操作**：`GET /docs/{id}/entities`（依版面/圖塊/圖層/類型篩選，回傳 handle 與幾何，分頁）、`/layers`、`/blocks`，讓 API 客戶端不必下載檔案即可取得編輯所需的 handle；並將 T085 既有標註 API（線性/對齊/半徑/直徑標註新增、覆寫文字、重算、刪除）開放為編輯操作。相依：T103e, T085（由 T103e 執行時新增）
+- [ ] **T108 反向代理信任設定**：`ANYDOC_TRUSTED_PROXIES`（IP/CIDR 清單），僅來自受信任代理的連線才採用 `X-Forwarded-For`/`Forwarded` 的用戶端 IP，供速率限制與日誌使用（部署於 Docker/反向代理後時避免所有用戶端共用一個 bucket）。相依：T104b（由 T104b 執行時新增）
 
 ## Phase 5 — Web 前端
 

@@ -30,8 +30,11 @@ from anydoc.core.security import UploadPolicy, secure_file
 
 __all__ = [
     "DocumentRecord",
+    "SessionLimitError",
     "SessionNotFoundError",
     "SessionStore",
+    "StorageFullError",
+    "StorageUsage",
     "sanitize_filename",
 ]
 
@@ -50,6 +53,39 @@ class SessionNotFoundError(AnyDocError):
     def __init__(self, doc_id: str) -> None:
         self.doc_id = doc_id
         super().__init__(f"Document not found: {doc_id}")
+
+
+class StorageFullError(AnyDocError):
+    """Raised when storing a document would exceed the storage quota of the store."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        super().__init__(f"Storage quota of {limit} bytes exhausted; try again later")
+
+
+class SessionLimitError(AnyDocError):
+    """Raised when the store already holds the largest allowed number of sessions.
+
+    ``retry_after`` is the number of seconds until the earliest session expires
+    (``None`` when unknown, e.g. while only uploads are in progress).
+    """
+
+    def __init__(self, limit: int, retry_after: float | None = None) -> None:
+        self.limit = limit
+        self.retry_after = retry_after
+        super().__init__(f"Session limit of {limit} documents reached; try again later")
+
+
+@dataclass(frozen=True)
+class StorageUsage:
+    """Current use of a session store: live sessions and bytes on disk.
+
+    ``bytes`` counts every file under the store root, including edit snapshots,
+    conversion/render caches and uploads still in progress.
+    """
+
+    documents: int
+    bytes: int
 
 
 def sanitize_filename(name: str | None) -> str:
@@ -118,6 +154,27 @@ class DocumentRecord:
         }
 
 
+def _tree_size(root: Path) -> int:
+    """Return the total size of the regular files below ``root`` (links not followed)."""
+    total = 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
 def _iso(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, UTC).isoformat().replace("+00:00", "Z")
 
@@ -133,6 +190,9 @@ class SessionStore:
             :class:`~anydoc.core.errors.SecurityLimitError`.
         policy: Security policy applied to every new document (ZIP limits, macro
             stripping, declared type check); defaults to ``UploadPolicy()``.
+        max_storage_bytes: Storage quota: total bytes all sessions may occupy on disk
+            (uploads, snapshots and caches); ``0`` means unlimited.
+        max_sessions: Largest number of live sessions; ``0`` means unlimited.
         clock: Function returning the current POSIX time (injectable for tests).
     """
 
@@ -143,14 +203,23 @@ class SessionStore:
         ttl: float = 3600.0,
         max_bytes: int = 200 * 1024 * 1024,
         policy: UploadPolicy | None = None,
+        max_storage_bytes: int = 0,
+        max_sessions: int = 0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         if ttl <= 0:
             raise ValueError("ttl must be positive")
         if max_bytes <= 0:
             raise ValueError("max_bytes must be positive")
+        if max_storage_bytes < 0:
+            raise ValueError("max_storage_bytes must not be negative")
+        if max_sessions < 0:
+            raise ValueError("max_sessions must not be negative")
         self.ttl = ttl
         self.max_bytes = max_bytes
+        self.max_storage_bytes = max_storage_bytes
+        self.max_sessions = max_sessions
+        self._pending = 0
         self.policy = policy or UploadPolicy()
         self._clock = clock
         self._lock = threading.RLock()
@@ -181,6 +250,10 @@ class SessionStore:
         macro-enabled extension such as ``.docm`` becomes ``.docx``) or rejected.
 
         Raises:
+            SessionLimitError: if ``max_sessions`` live sessions (uploads in progress
+                included) already exist.
+            StorageFullError: if the document would push the bytes on disk beyond
+                ``max_storage_bytes``.
             SecurityLimitError: if the document is larger than ``max_bytes``, is a ZIP
                 bomb (:class:`~anydoc.core.errors.ZipBombError`) or has macros the
                 policy refuses (:class:`~anydoc.core.errors.MacroRejectedError`).
@@ -190,13 +263,39 @@ class SessionStore:
             CorruptFileError: if a ZIP container is unreadable.
         """
         self._check_open()
+        with self._lock:
+            self._check_session_limit()
+            self._pending += 1
+        try:
+            return self._create(filename, data, content_type)
+        finally:
+            with self._lock:
+                self._pending -= 1
+
+    def _check_session_limit(self) -> None:
+        if not self.max_sessions:
+            return
+        live = self.all()
+        if len(live) + self._pending >= self.max_sessions:
+            retry = None
+            if live:
+                retry = max(0.0, min(r.expires for r in live) - self._clock())
+            raise SessionLimitError(self.max_sessions, retry)
+
+    def _create(
+        self,
+        filename: str | None,
+        data: bytes | BinaryIO | Iterable[bytes],
+        content_type: str | None,
+    ) -> DocumentRecord:
         doc_id = uuid.uuid4().hex
         name = sanitize_filename(filename)
         folder = self.root / doc_id
+        budget = self._storage_budget()
         folder.mkdir(mode=0o700)
         target = folder / name
         try:
-            size = self._write(target, data)
+            size = self._write(target, data, budget)
             if size == 0:
                 raise UnsupportedFormatError(f"Empty file: {name}")
             detection = detect(target)
@@ -234,7 +333,21 @@ class SessionStore:
             raise
         return record
 
-    def _write(self, target: Path, data: bytes | BinaryIO | Iterable[bytes]) -> int:
+    def _storage_budget(self) -> int | None:
+        """Bytes a new document may still occupy (``None`` when unlimited)."""
+        if not self.max_storage_bytes:
+            return None
+        budget = self.max_storage_bytes - self.usage().bytes
+        if budget <= 0:
+            raise StorageFullError(self.max_storage_bytes)
+        return budget
+
+    def _write(
+        self,
+        target: Path,
+        data: bytes | BinaryIO | Iterable[bytes],
+        budget: int | None = None,
+    ) -> int:
         chunks: Iterable[bytes]
         if isinstance(data, bytes | bytearray | memoryview):
             chunks = (bytes(data),)
@@ -250,6 +363,8 @@ class SessionStore:
                     raise SecurityLimitError(
                         f"Upload exceeds the size limit of {self.max_bytes} bytes"
                     )
+                if budget is not None and size > budget:
+                    raise StorageFullError(self.max_storage_bytes)
                 out.write(chunk)
         return size
 
@@ -297,6 +412,23 @@ class SessionStore:
         with self._lock:
             records = [r for r in self._scan() if r.expires > now]
         return sorted(records, key=lambda r: (r.created, r.id))
+
+    def usage(self) -> StorageUsage:
+        """Return the number of live sessions and the bytes stored under the root."""
+        self._check_open()
+        return StorageUsage(documents=len(self.all()), bytes=_tree_size(self.root))
+
+    def ensure_capacity(self, extra: int = 0) -> None:
+        """Check that ``extra`` more bytes fit in the storage quota.
+
+        Used before operations that grow a session (edits keep a snapshot of the
+        previous version).
+
+        Raises:
+            StorageFullError: if the quota is set and would be exceeded.
+        """
+        if self.max_storage_bytes and self.usage().bytes + extra > self.max_storage_bytes:
+            raise StorageFullError(self.max_storage_bytes)
 
     def __len__(self) -> int:
         return len(self.all())

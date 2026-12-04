@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,8 +56,15 @@ from anydoc.server.edits import (
     NothingToUndoError,
     operation_specs,
 )
+from anydoc.server.limits import RateLimiter, RateLimitMiddleware
 from anydoc.server.settings import ServerSettings
-from anydoc.server.store import DocumentRecord, SessionNotFoundError, SessionStore
+from anydoc.server.store import (
+    DocumentRecord,
+    SessionLimitError,
+    SessionNotFoundError,
+    SessionStore,
+    StorageFullError,
+)
 from anydoc.server.views import (
     PartNotFoundError,
     document_info,
@@ -77,6 +85,8 @@ _MULTIPART_OVERHEAD = 64 * 1024
 
 _ERROR_STATUS: tuple[tuple[type[AnyDocError], int, str], ...] = (
     (SessionNotFoundError, 404, "not_found"),
+    (StorageFullError, 507, "insufficient_storage"),
+    (SessionLimitError, 429, "too_many_sessions"),
     (PartNotFoundError, 404, "part_not_found"),
     (UnknownTargetError, 400, "unknown_target"),
     (InvalidOperationError, 400, "invalid_operation"),
@@ -100,7 +110,10 @@ _HTTP_CODES = {
     413: "too_large",
     415: "unsupported_format",
     422: "validation_error",
+    429: "rate_limited",
+    507: "insufficient_storage",
 }
+_UNLIMITED_PATHS = ("/health",)
 
 
 class HealthResponse(BaseModel):
@@ -111,6 +124,15 @@ class HealthResponse(BaseModel):
     documents: int = Field(description="Number of live document sessions.")
     max_upload_bytes: int
     session_ttl_seconds: float
+    storage_bytes: int = Field(
+        description="Bytes stored by all sessions (uploads, edit snapshots, caches)."
+    )
+    max_storage_bytes: int = Field(description="Storage quota in bytes (0 = unlimited).")
+    max_documents: int = Field(description="Largest number of live sessions (0 = unlimited).")
+    rate_limit_per_minute: float = Field(
+        description="Sustained requests per minute per client IP (0 = not limited)."
+    )
+    rate_limit_burst: int = Field(description="Requests a client may send at once.")
 
 
 class FormatInfo(BaseModel):
@@ -422,17 +444,24 @@ _UPLOAD_SCHEMA: dict[str, Any] = {
 
 
 def create_app(
-    settings: ServerSettings | None = None, *, store: SessionStore | None = None
+    settings: ServerSettings | None = None,
+    *,
+    store: SessionStore | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
     """Create the AnyDocument API application.
 
     Args:
         settings: Server settings; defaults to :meth:`ServerSettings.from_env`.
         store: Session store to use instead of one built from ``settings`` (the
-            caller keeps ownership: it is not closed when the application stops).
+            caller keeps ownership: it is not closed when the application stops);
+            its own storage quota and session limit apply.
+        rate_limiter: Per-client rate limiter to use instead of one built from
+            ``settings.rate_limit``/``rate_burst``.
 
-    The store is available as ``app.state.store`` and the settings as
-    ``app.state.settings``.
+    The store is available as ``app.state.store``, the settings as
+    ``app.state.settings`` and the rate limiter (``None`` when disabled) as
+    ``app.state.rate_limiter``.
     """
     cfg = settings or ServerSettings.from_env()
     owns_store = store is None
@@ -442,10 +471,15 @@ def create_app(
             ttl=cfg.session_ttl,
             max_bytes=cfg.max_upload_bytes,
             policy=cfg.upload_policy(),
+            max_storage_bytes=cfg.max_storage_bytes,
+            max_sessions=cfg.max_sessions,
         )
         if store is None
         else store
     )
+    limiter = rate_limiter
+    if limiter is None and cfg.rate_limit > 0:
+        limiter = RateLimiter(cfg.rate_limit / 60.0, cfg.rate_burst)
     max_bytes = min(cfg.max_upload_bytes, sessions.max_bytes)
 
     async def _sweep() -> None:
@@ -479,12 +513,18 @@ def create_app(
     )
     app.state.settings = cfg
     app.state.store = sessions
+    app.state.rate_limiter = limiter
+    if limiter is not None:
+        app.add_middleware(RateLimitMiddleware, limiter=limiter, exempt=_UNLIMITED_PATHS)
 
     @app.exception_handler(AnyDocError)
     async def _anydoc_error(_: Request, exc: AnyDocError) -> JSONResponse:
         for kind, status_code, code in _ERROR_STATUS:
             if isinstance(exc, kind):
-                return _error(status_code, code, str(exc))
+                response = _error(status_code, code, str(exc))
+                if isinstance(exc, SessionLimitError) and exc.retry_after is not None:
+                    response.headers["Retry-After"] = str(max(1, math.ceil(exc.retry_after)))
+                return response
         return _error(500, "internal_error", str(exc))
 
     @app.exception_handler(StarletteHTTPException)
@@ -505,13 +545,22 @@ def create_app(
 
     @app.get("/health", response_model=HealthResponse, tags=["service"])
     def health() -> HealthResponse:
-        """Report that the service is alive, with its version and limits."""
+        """Report that the service is alive, with its version, limits and usage.
+
+        Never rate limited, so monitoring keeps working while clients are throttled.
+        """
+        usage = sessions.usage()
         return HealthResponse(
             status="ok",
             version=__version__,
-            documents=len(sessions),
+            documents=usage.documents,
             max_upload_bytes=max_bytes,
             session_ttl_seconds=sessions.ttl,
+            storage_bytes=usage.bytes,
+            max_storage_bytes=sessions.max_storage_bytes,
+            max_documents=sessions.max_sessions,
+            rate_limit_per_minute=0.0 if limiter is None else limiter.rate * 60.0,
+            rate_limit_burst=0 if limiter is None else limiter.burst,
         )
 
     @app.get("/formats", response_model=list[FormatInfo], tags=["service"])
@@ -532,7 +581,7 @@ def create_app(
         response_model=DocumentInfo,
         status_code=201,
         tags=["documents"],
-        responses=_errors(400, 413, 415, 422),
+        responses=_errors(400, 413, 415, 422, 429, 507),
         openapi_extra=_UPLOAD_SCHEMA,
     )
     async def upload(request: Request, response: Response) -> DocumentInfo:
@@ -543,7 +592,10 @@ def create_app(
         empty or unrecognised files (415 ``unsupported_format``) and files whose name
         or declared MIME type contradicts the content (415 ``format_mismatch``).
         Macros are stripped (``macros_removed``) or, with the ``reject`` policy,
-        refused (422 ``macros_not_allowed``).
+        refused (422 ``macros_not_allowed``). When the storage quota is used up the
+        upload fails with 507 ``insufficient_storage``; when the session limit is
+        reached, with 429 ``too_many_sessions`` (``Retry-After`` tells when the
+        earliest session expires).
         """
         too_large = HTTPException(
             413,
@@ -825,7 +877,7 @@ def create_app(
         response_model=DocumentInfo,
         status_code=201,
         tags=["conversion"],
-        responses=_errors(400, 404, 413, 415, 422, 501),
+        responses=_errors(400, 404, 413, 415, 422, 429, 501, 507),
     )
     def convert_to_session(
         record: _RecordDep, target: _TargetQuery, response: Response
@@ -893,7 +945,7 @@ def create_app(
         "/docs/{doc_id}/edit",
         response_model=EditResponse,
         tags=["editing"],
-        responses=_errors(400, 404, 413, 422),
+        responses=_errors(400, 404, 413, 422, 507),
     )
     def edit(record: _RecordDep, body: EditRequest) -> EditResponse:
         """Apply edit operations in order as one undoable step.
@@ -901,7 +953,9 @@ def create_app(
         Every operation is validated first; if any fails, the document is left
         unchanged (all or nothing). The previous version is kept for `/undo`.
         See `/operations` for the operations and parameters of the document's format.
+        Refused with 507 when the snapshot would not fit in the storage quota.
         """
+        sessions.ensure_capacity(record.size)
         result = _editor(record).apply(
             [op.model_dump() for op in body.operations], resolve=_resolve
         )
