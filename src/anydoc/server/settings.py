@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from anydoc.core.security import MacroPolicy, UploadPolicy, ZipLimits
+from anydoc.server.auth import ApiKeyAuthenticator, parse_api_keys
 
 DEFAULT_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 DEFAULT_SESSION_TTL = 3600.0
@@ -37,6 +38,9 @@ ENV_MAX_STORAGE_MB = "ANYDOC_MAX_STORAGE_MB"
 ENV_MAX_SESSIONS = "ANYDOC_MAX_SESSIONS"
 ENV_RATE_LIMIT = "ANYDOC_RATE_LIMIT"
 ENV_RATE_BURST = "ANYDOC_RATE_BURST"
+ENV_API_KEYS = "ANYDOC_API_KEYS"
+ENV_PUBLIC_HEALTH = "ANYDOC_PUBLIC_HEALTH"
+ENV_PUBLIC_DOCS = "ANYDOC_PUBLIC_DOCS"
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -69,6 +73,14 @@ class ServerSettings:
         rate_limit: Sustained requests per minute allowed per client IP (default
             600); ``0`` disables rate limiting. ``/health`` is never limited.
         rate_burst: Requests a client may send at once (token bucket capacity).
+        api_keys: Accepted API keys (at least 16 characters each). Empty (default)
+            means no authentication (development mode: ``anydoc serve`` then only
+            binds loopback interfaces). With keys, every request must send
+            ``Authorization: Bearer <key>`` or ``X-API-Key: <key>``.
+        public_health: Serve ``/health`` without a key (default ``True``).
+        public_docs: Serve the OpenAPI schema and the interactive documentation
+            (``/openapi.json``, ``/api/docs``, ``/api/redoc``) without a key
+            (default ``True``).
     """
 
     storage_dir: Path | None = None
@@ -85,6 +97,17 @@ class ServerSettings:
     max_sessions: int = DEFAULT_MAX_SESSIONS
     rate_limit: float = DEFAULT_RATE_LIMIT
     rate_burst: int = DEFAULT_RATE_BURST
+    api_keys: tuple[str, ...] = ()
+    public_health: bool = True
+    public_docs: bool = True
+
+    def __repr__(self) -> str:
+        # API keys are secrets: never show them in logs or tracebacks.
+        fields = ", ".join(
+            f"{name}=<{len(value)} keys>" if name == "api_keys" else f"{name}={value!r}"
+            for name, value in self.__dict__.items()
+        )
+        return f"{type(self).__name__}({fields})"
 
     def __post_init__(self) -> None:
         if self.max_upload_bytes <= 0:
@@ -104,6 +127,17 @@ class ServerSettings:
         if self.rate_burst < 1:
             raise ValueError("rate_burst must be at least 1")
         self.upload_policy()  # validates the ZIP limits and the macro policy
+        if self.api_keys:
+            ApiKeyAuthenticator(self.api_keys)  # validates the keys
+
+    @property
+    def auth_enabled(self) -> bool:
+        """Whether requests must carry an API key."""
+        return bool(self.api_keys)
+
+    def authenticator(self) -> ApiKeyAuthenticator | None:
+        """Return the API key checker, or ``None`` when authentication is off."""
+        return ApiKeyAuthenticator(self.api_keys) if self.api_keys else None
 
     def upload_policy(self) -> UploadPolicy:
         """Return the upload security policy described by these settings."""
@@ -129,7 +163,9 @@ class ServerSettings:
         ``ANYDOC_CHECK_TYPE`` (``true``/``false``), ``ANYDOC_MAX_STORAGE_MB``
         (megabytes, ``0`` = unlimited), ``ANYDOC_MAX_SESSIONS`` (``0`` = unlimited),
         ``ANYDOC_RATE_LIMIT`` (requests per minute per client, ``0`` = off) and
-        ``ANYDOC_RATE_BURST`` (requests at once).
+        ``ANYDOC_RATE_BURST`` (requests at once), ``ANYDOC_API_KEYS`` (comma
+        separated keys; unset = no authentication), ``ANYDOC_PUBLIC_HEALTH`` and
+        ``ANYDOC_PUBLIC_DOCS`` (``true``/``false``).
         Unset or blank variables keep the defaults.
 
         Raises:
@@ -157,9 +193,20 @@ class ServerSettings:
         policy = env.get(ENV_MACRO_POLICY, "").strip().lower() or DEFAULT_MACRO_POLICY
         if policy not in ("strip", "reject", "keep"):
             raise ValueError(f"{ENV_MACRO_POLICY} must be strip, reject or keep, got {policy!r}")
-        check_raw = env.get(ENV_CHECK_TYPE, "").strip().lower()
-        if check_raw and check_raw not in _TRUE | _FALSE:
-            raise ValueError(f"{ENV_CHECK_TYPE} must be true or false, got {check_raw!r}")
+
+        def flag(name: str, default: bool) -> bool:
+            raw = env.get(name, "").strip().lower()
+            if not raw:
+                return default
+            if raw not in _TRUE | _FALSE:
+                raise ValueError(f"{name} must be true or false, got {raw!r}")
+            return raw in _TRUE
+
+        check_type = flag(ENV_CHECK_TYPE, True)
+        try:
+            api_keys = parse_api_keys(env.get(ENV_API_KEYS, ""))
+        except ValueError as exc:
+            raise ValueError(f"{ENV_API_KEYS}: {exc}") from None
         storage_mb = number(ENV_MAX_STORAGE_MB)
         max_sessions = number(ENV_MAX_SESSIONS)
         rate = number(ENV_RATE_LIMIT)
@@ -178,11 +225,14 @@ class ServerSettings:
             ),
             zip_max_entries=DEFAULT_ZIP_MAX_ENTRIES if entries is None else int(entries),
             macro_policy=policy,  # type: ignore[arg-type]
-            check_type=check_raw not in _FALSE,
+            check_type=check_type,
             max_storage_bytes=(
                 DEFAULT_MAX_STORAGE_BYTES if storage_mb is None else int(storage_mb * 1024 * 1024)
             ),
             max_sessions=DEFAULT_MAX_SESSIONS if max_sessions is None else int(max_sessions),
             rate_limit=DEFAULT_RATE_LIMIT if rate is None else rate,
             rate_burst=DEFAULT_RATE_BURST if burst is None else int(burst),
+            api_keys=api_keys,
+            public_health=flag(ENV_PUBLIC_HEALTH, True),
+            public_docs=flag(ENV_PUBLIC_DOCS, True),
         )

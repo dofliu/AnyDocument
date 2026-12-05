@@ -24,7 +24,14 @@ def served(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         calls.append({"app": application, **kwargs})
 
     monkeypatch.setattr(uvicorn, "run", fake_run)
-    for name in ("ANYDOC_STORAGE_DIR", "ANYDOC_MAX_UPLOAD_MB", "ANYDOC_SESSION_TTL"):
+    for name in (
+        "ANYDOC_STORAGE_DIR",
+        "ANYDOC_MAX_UPLOAD_MB",
+        "ANYDOC_SESSION_TTL",
+        "ANYDOC_API_KEYS",
+        "ANYDOC_PUBLIC_HEALTH",
+        "ANYDOC_PUBLIC_DOCS",
+    ):
         monkeypatch.delenv(name, raising=False)
     return calls
 
@@ -56,6 +63,8 @@ def test_serve_options(served: list[dict[str, Any]], tmp_path: Path) -> None:
             "0.5",
             "--session-ttl",
             "30",
+            # T104c: a non-loopback interface without API keys must be opted into.
+            "--allow-unauthenticated",
         ],
     )
     assert result.exit_code == 0, result.output
@@ -110,3 +119,59 @@ def test_serve_without_server_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result.exit_code == 1
     assert "anydoc[server]" in result.output
     assert "uvicorn" in result.output
+
+
+# --- T104c: API keys and the loopback-only development mode ---
+
+KEY = "k" * 16 + "-serve-test"
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.20", "example.com"])
+def test_serve_refuses_public_host_without_keys(served: list[dict[str, Any]], host: str) -> None:
+    result = runner.invoke(app, ["serve", "--host", host])
+    assert result.exit_code == 1
+    assert "ANYDOC_API_KEYS" in result.output
+    assert "--allow-unauthenticated" in result.output
+    assert served == []
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "::1", "localhost"])
+def test_serve_loopback_without_keys(served: list[dict[str, Any]], host: str) -> None:
+    result = runner.invoke(app, ["serve", "--host", host])
+    assert result.exit_code == 0, result.output
+    assert "Warning" not in result.output
+    assert served[0]["app"].state.authenticator is None
+    served[0]["app"].state.store.close()
+
+
+def test_serve_allow_unauthenticated_warns(served: list[dict[str, Any]]) -> None:
+    result = runner.invoke(app, ["serve", "--host", "0.0.0.0", "--allow-unauthenticated"])
+    assert result.exit_code == 0, result.output
+    assert "WITHOUT authentication" in result.output
+    assert served[0]["host"] == "0.0.0.0"
+    served[0]["app"].state.store.close()
+
+
+def test_serve_public_host_with_keys(
+    served: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANYDOC_API_KEYS", KEY)
+    result = runner.invoke(app, ["serve", "--host", "0.0.0.0"])
+    assert result.exit_code == 0, result.output
+    assert "Warning" not in result.output
+    application = served[0]["app"]
+    assert application.state.settings.auth_enabled
+    assert application.state.authenticator.verify(KEY)
+    assert KEY not in result.output
+    application.state.store.close()
+
+
+def test_serve_rejects_short_key(
+    served: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANYDOC_API_KEYS", "short")
+    result = runner.invoke(app, ["serve"])
+    assert result.exit_code == 1
+    assert "ANYDOC_API_KEYS" in result.output
+    assert "16" in result.output
+    assert served == []

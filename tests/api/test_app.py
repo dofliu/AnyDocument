@@ -56,6 +56,7 @@ def test_health(client: TestClient) -> None:
         "max_documents": 0,
         "rate_limit_per_minute": 600.0,
         "rate_limit_burst": 120,
+        "auth_required": False,
     }
     _upload(client)
     health = client.get("/health").json()

@@ -151,6 +151,12 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   以連線端 IP 為鍵的 token bucket（`ANYDOC_RATE_LIMIT` 每分鐘次數，預設 600；`ANYDOC_RATE_BURST` 預設 120；不信任
   `X-Forwarded-For`），由 ASGI `RateLimitMiddleware` 套用，超過回 429 `rate_limited` 與 `Retry-After`、`X-RateLimit-Limit`；
   `/health` 不受限並回報 `storage_bytes`、`max_storage_bytes`、`max_documents`、`rate_limit_per_minute`、`rate_limit_burst`。三者設 0 皆停用。
+- API 驗證（T104c）：`anydoc.server.auth`。`ANYDOC_API_KEYS`（逗號/空白分隔，每把 ≥ 16 字元、僅限 token 字元）設定後，
+  每個請求須帶 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`，否則回 401 `unauthorized`（`WWW-Authenticate: Bearer`）。
+  金鑰只保存 SHA-256 摘要並以 `hmac.compare_digest` 逐一比對所有金鑰（不提早結束）；`ServerSettings.__repr__` 隱藏金鑰。
+  `ANYDOC_PUBLIC_HEALTH`、`ANYDOC_PUBLIC_DOCS`（預設皆 true）決定 `/health` 與 `/openapi.json`、`/api/docs`、`/api/redoc` 是否免金鑰。
+  中介層順序：速率限制 → 驗證 → 路由（猜金鑰會耗用速率限制）。啟用時 OpenAPI 宣告 `bearerAuth`/`apiKeyHeader` 安全機制。
+  未設定金鑰即開發模式：`anydoc serve` 只允許綁定 loopback（127.0.0.0/8、::1、localhost），其他介面須加 `--allow-unauthenticated`。
 - API 路由：文件集合為 `/docs`（`POST /docs` 上傳、`/docs/{id}`、`/docs/{id}/download`），因此互動式 API 文件改掛在
   `/api/docs`（Swagger）與 `/api/redoc`，OpenAPI 於 `/openapi.json`；錯誤一律回傳 `{"error": {"code", "message"}}`。
   伺服器相依套件（FastAPI、Uvicorn、python-multipart）為選用 extra `server`。

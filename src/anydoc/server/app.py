@@ -19,6 +19,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -39,6 +40,7 @@ from anydoc.core.errors import (
     ZipBombError,
 )
 from anydoc.core.registry import registry
+from anydoc.server.auth import ApiKeyAuthenticator, ApiKeyMiddleware
 from anydoc.server.conversions import (
     ConvertedFile,
     UnknownTargetError,
@@ -104,6 +106,7 @@ _ERROR_STATUS: tuple[tuple[type[AnyDocError], int, str], ...] = (
 )
 _HTTP_CODES = {
     400: "bad_request",
+    401: "unauthorized",
     404: "not_found",
     405: "method_not_allowed",
     409: "conflict",
@@ -114,6 +117,12 @@ _HTTP_CODES = {
     507: "insufficient_storage",
 }
 _UNLIMITED_PATHS = ("/health",)
+_HEALTH_PATHS = ("/health",)
+_DOC_PATHS = ("/openapi.json", "/api/docs", "/api/docs/oauth2-redirect", "/api/redoc")
+_SECURITY_SCHEMES: dict[str, Any] = {
+    "bearerAuth": {"type": "http", "scheme": "bearer", "description": "API key as bearer token"},
+    "apiKeyHeader": {"type": "apiKey", "in": "header", "name": "X-API-Key"},
+}
 
 
 class HealthResponse(BaseModel):
@@ -133,6 +142,9 @@ class HealthResponse(BaseModel):
         description="Sustained requests per minute per client IP (0 = not limited)."
     )
     rate_limit_burst: int = Field(description="Requests a client may send at once.")
+    auth_required: bool = Field(
+        default=False, description="Whether requests must carry an API key."
+    )
 
 
 class FormatInfo(BaseModel):
@@ -448,6 +460,7 @@ def create_app(
     *,
     store: SessionStore | None = None,
     rate_limiter: RateLimiter | None = None,
+    authenticator: ApiKeyAuthenticator | None = None,
 ) -> FastAPI:
     """Create the AnyDocument API application.
 
@@ -458,10 +471,16 @@ def create_app(
             its own storage quota and session limit apply.
         rate_limiter: Per-client rate limiter to use instead of one built from
             ``settings.rate_limit``/``rate_burst``.
+        authenticator: API key checker to use instead of one built from
+            ``settings.api_keys``.
 
     The store is available as ``app.state.store``, the settings as
-    ``app.state.settings`` and the rate limiter (``None`` when disabled) as
-    ``app.state.rate_limiter``.
+    ``app.state.settings``, the rate limiter (``None`` when disabled) as
+    ``app.state.rate_limiter`` and the API key checker (``None`` when
+    authentication is off) as ``app.state.authenticator``.
+
+    Requests are rate limited before they are authenticated, so guessing keys
+    counts against the client's rate limit.
     """
     cfg = settings or ServerSettings.from_env()
     owns_store = store is None
@@ -480,6 +499,12 @@ def create_app(
     limiter = rate_limiter
     if limiter is None and cfg.rate_limit > 0:
         limiter = RateLimiter(cfg.rate_limit / 60.0, cfg.rate_burst)
+    auth = authenticator if authenticator is not None else cfg.authenticator()
+    public_paths: tuple[str, ...] = ()
+    if cfg.public_health:
+        public_paths += _HEALTH_PATHS
+    if cfg.public_docs:
+        public_paths += _DOC_PATHS
     max_bytes = min(cfg.max_upload_bytes, sessions.max_bytes)
 
     async def _sweep() -> None:
@@ -514,6 +539,10 @@ def create_app(
     app.state.settings = cfg
     app.state.store = sessions
     app.state.rate_limiter = limiter
+    app.state.authenticator = auth
+    # Middleware added last runs first: rate limiting wraps authentication.
+    if auth is not None:
+        app.add_middleware(ApiKeyMiddleware, authenticator=auth, public=public_paths)
     if limiter is not None:
         app.add_middleware(RateLimitMiddleware, limiter=limiter, exempt=_UNLIMITED_PATHS)
 
@@ -561,6 +590,7 @@ def create_app(
             max_documents=sessions.max_sessions,
             rate_limit_per_minute=0.0 if limiter is None else limiter.rate * 60.0,
             rate_limit_burst=0 if limiter is None else limiter.burst,
+            auth_required=auth is not None,
         )
 
     @app.get("/formats", response_model=list[FormatInfo], tags=["service"])
@@ -1001,5 +1031,25 @@ def create_app(
         """Close a document session and remove its file."""
         sessions.delete(doc_id)
         return Response(status_code=204)
+
+    if auth is not None:
+
+        def _openapi() -> dict[str, Any]:
+            if app.openapi_schema is None:
+                schema = get_openapi(
+                    title=app.title,
+                    version=app.version,
+                    description=app.description,
+                    routes=app.routes,
+                )
+                schema.setdefault("components", {})["securitySchemes"] = dict(_SECURITY_SCHEMES)
+                schema["security"] = [{name: []} for name in _SECURITY_SCHEMES]
+                for path in public_paths:
+                    for operation in schema.get("paths", {}).get(path, {}).values():
+                        operation["security"] = []
+                app.openapi_schema = schema
+            return app.openapi_schema
+
+        app.openapi = _openapi  # type: ignore[method-assign]
 
     return app

@@ -2360,8 +2360,20 @@ def serve(
     session_ttl: Annotated[
         float | None, typer.Option("--session-ttl", help="Seconds a document lives when idle.")
     ] = None,
+    allow_unauthenticated: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unauthenticated",
+            help="Bind a non-loopback interface without ANYDOC_API_KEYS (not recommended).",
+        ),
+    ] = False,
 ) -> None:
-    """Run the HTTP API server (needs the ``server`` extra: fastapi, uvicorn)."""
+    """Run the HTTP API server (needs the ``server`` extra: fastapi, uvicorn).
+
+    Without ``ANYDOC_API_KEYS`` the server runs unauthenticated and only binds
+    loopback interfaces (``127.0.0.1``, ``::1``, ``localhost``) unless
+    ``--allow-unauthenticated`` is given.
+    """
     try:
         import uvicorn
 
@@ -2382,4 +2394,16 @@ def serve(
             settings = dataclasses.replace(settings, session_ttl=session_ttl)
     except ValueError as exc:
         raise _fail(str(exc)) from None
+    from anydoc.server.auth import is_loopback_host
+
+    if not settings.auth_enabled and not is_loopback_host(host):
+        if not allow_unauthenticated:
+            raise _fail(
+                f"Refusing to bind {host} without authentication: set ANYDOC_API_KEYS "
+                "(comma separated keys of 16+ characters) or pass --allow-unauthenticated"
+            )
+        typer.echo(
+            f"Warning: serving on {host} WITHOUT authentication (ANYDOC_API_KEYS is unset)",
+            err=True,
+        )
     uvicorn.run(create_app(settings), host=host, port=port)
