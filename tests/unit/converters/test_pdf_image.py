@@ -142,3 +142,29 @@ def test_encode_roundtrip_bytes(tmp_path: Path) -> None:
     pdf = _multipage_pdf(tmp_path, 1)
     (f,) = pdf_to_images(pdf, tmp_path / "w", "webp", dpi=72)
     assert Image.open(io.BytesIO(f.read_bytes())).format == "WEBP"
+
+
+# -- page selection (T105) ------------------------------------------------------------
+
+
+def test_pdf_to_image_edge_selects_page(tmp_path: Path) -> None:
+    from anydoc.core.convert import ConversionGraph
+
+    pdf = tmp_path / "two.pdf"
+    colors = []
+    for color in ("red", "blue"):
+        path = tmp_path / f"{color}.png"
+        Image.new("RGB", (40, 30), color).save(path)
+        colors.append(path)
+    images_to_pdf(colors, pdf)
+    g = ConversionGraph()
+    register_pdf_image(g)
+    edge = next(c for c in g.converters() if c.src == "pdf" and c.dst == "png")
+    assert edge.single_part == "page" and edge.part_func is not None
+    edge.part_func(pdf, tmp_path / "p2.png", 1)
+    edge.func(pdf, tmp_path / "p1.png")
+    with Image.open(tmp_path / "p2.png") as second, Image.open(tmp_path / "p1.png") as first:
+        r2, g2, b2 = second.convert("RGB").getpixel((5, 5))  # type: ignore[misc]
+        r1, g1, b1 = first.convert("RGB").getpixel((5, 5))  # type: ignore[misc]
+        assert b2 > 240 and r2 < 16 and g2 < 16
+        assert r1 > 240 and g1 < 16 and b1 < 16

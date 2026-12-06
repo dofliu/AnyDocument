@@ -73,6 +73,7 @@ def test_conversions_csv(client: TestClient) -> None:
         "available": True,
         "requires": [],
         "single_part": None,
+        "part_param": None,
         "url": f"/docs/{doc_id}/convert?to=xlsx",
     }
     flags = [t["available"] for t in body["targets"]]

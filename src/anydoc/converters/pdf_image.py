@@ -137,12 +137,21 @@ def images_to_pdf(sources: Sequence[str | Path], dst: str | Path, *, dpi: float 
 def _pdf_to_image(fmt: str) -> Converter:
     def func(src: Path, dst: Path) -> None:
         # A graph edge yields a single file: the first page. Use pdf_to_images for all pages.
-        image = _render_pages(src, 144.0, [0])[0]
+        part(src, dst, 0)
+
+    def part(src: Path, dst: Path, index: int) -> None:
+        image = _render_pages(src, 144.0, [index])[0]
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(_encode(image, fmt))
 
     return Converter(
-        "pdf", fmt, func, cost=1.0, name=f"pdf->{fmt} (first page)", single_part="page"
+        "pdf",
+        fmt,
+        func,
+        cost=1.0,
+        name=f"pdf->{fmt} (first page)",
+        single_part="page",
+        part_func=part,
     )
 
 

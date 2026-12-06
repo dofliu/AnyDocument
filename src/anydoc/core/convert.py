@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from anydoc.core.registry import HandlerRegistry
 
 ConvertFunc = Callable[[Path, Path], None]
+PartFunc = Callable[[Path, Path, int], None]
+"""``func(src_path, dst_path, index)``: convert only the 0-based part ``index`` of ``src``."""
 
 
 class ConversionPathError(AnyDocError):
@@ -35,6 +37,8 @@ class Converter:
     name: str = ""
     single_part: str = ""
     """Unit (``page``, ``sheet``) of which only the first is converted; empty if all are."""
+    part_func: PartFunc | None = None
+    """Converts one chosen part (0-based) instead of the first; only for single-part edges."""
 
     def available(self) -> bool:
         """Return whether every external tool this converter needs is installed."""

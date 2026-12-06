@@ -333,3 +333,35 @@ def test_cli_convert_png_to_jpg(tmp_path: Path) -> None:
     with Image.open(io.BytesIO(target.read_bytes())) as im:
         assert im.format == "JPEG"
         assert min(im.getpixel((30, 10))) > 240  # type: ignore[arg-type]
+
+
+# -- frame selection (T105) -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(("frame", "color"), [(0, (255, 0, 0)), (1, (0, 255, 0)), (2, (0, 0, 255))])
+def test_convert_image_selects_frame(tmp_path: Path, frame: int, color: tuple[int, ...]) -> None:
+    src = _animation(tmp_path / "anim.gif")
+    out = convert_image(src, tmp_path / f"f{frame}.gif", frame=frame)
+    with Image.open(out) as im:
+        assert getattr(im, "n_frames", 1) == 1
+        assert im.convert("RGB").getpixel((0, 0)) == color
+
+
+@pytest.mark.parametrize("frame", [-1, 3])
+def test_convert_image_frame_out_of_range(tmp_path: Path, frame: int) -> None:
+    src = _animation(tmp_path / "anim.gif")
+    with pytest.raises(ValueError, match="out of range"):
+        convert_image(src, tmp_path / "x.png", frame=frame)
+
+
+def test_frame_dropping_edges_select_frames(tmp_path: Path) -> None:
+    g = ConversionGraph()
+    register_image(g)
+    edge = next(c for c in g.converters() if c.src == "gif" and c.dst == "png")
+    assert edge.single_part == "frame" and edge.part_func is not None
+    keep = next(c for c in g.converters() if c.src == "gif" and c.dst == "webp")
+    assert keep.part_func is None
+    src = _animation(tmp_path / "anim.gif")
+    edge.part_func(src, tmp_path / "last.png", 2)
+    with Image.open(tmp_path / "last.png") as im:
+        assert im.convert("RGB").getpixel((0, 0)) == (0, 0, 255)

@@ -111,6 +111,7 @@ def convert_image(
     quality: int = 90,
     background: str | tuple[int, int, int] = "white",
     all_frames: bool = True,
+    frame: int | None = None,
 ) -> Path:
     """Convert a raster image directly into another raster format with Pillow.
 
@@ -119,10 +120,12 @@ def convert_image(
     count when the target is GIF, WebP or TIFF and ``all_frames`` is true; PNG, JPEG and
     BMP receive the first frame only. Transparent pixels are kept for PNG/GIF/WebP/TIFF
     and composited onto ``background`` for JPEG and BMP. ICC profiles and EXIF data are
-    carried over where the target format supports them.
+    carried over where the target format supports them. With ``frame`` (0-based) only
+    that frame is converted.
 
     Raises:
-        ValueError: on an unsupported target format or invalid ``quality``/``background``.
+        ValueError: on an unsupported target format, invalid ``quality``/``background``
+            or a ``frame`` index out of range.
         CorruptFileError: if ``src`` is not a readable image.
     """
     src_p, dst_p = Path(src), Path(dst)
@@ -132,6 +135,11 @@ def convert_image(
     bg = ImageColor.getrgb(background) if isinstance(background, str) else background
     bg_rgb = (bg[0], bg[1], bg[2])
     frames, info = _read_frames(src_p)
+    if frame is not None:
+        if not 0 <= frame < len(frames):
+            raise ValueError(f"frame {frame} out of range (image has {len(frames)})")
+        frames = frames[frame : frame + 1]
+        info.pop("durations", None)
     keep_all = all_frames and target in MULTI_FRAME_FORMATS and len(frames) > 1
     if not keep_all:
         frames = frames[:1]
@@ -163,13 +171,18 @@ def _direct(src: str, dst: str) -> Converter:
     def func(src_path: Path, dst_path: Path) -> None:
         convert_image(src_path, dst_path, dst)
 
+    def part(src_path: Path, dst_path: Path, index: int) -> None:
+        convert_image(src_path, dst_path, dst, frame=index)
+
+    multi = dst in MULTI_FRAME_FORMATS
     return Converter(
         src,
         dst,
         func,
         cost=DIRECT_COST,
         name=f"{src}->{dst} (pillow)",
-        single_part="" if dst in MULTI_FRAME_FORMATS else "frame",
+        single_part="" if multi else "frame",
+        part_func=None if multi else part,
     )
 
 

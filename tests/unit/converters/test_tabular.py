@@ -463,3 +463,28 @@ def test_cli_convert_json_to_xlsx(tmp_path: Path) -> None:
     result = runner.invoke(app, ["convert", str(src), str(tmp_path / "o.xlsx")])
     assert result.exit_code == 0, result.output
     assert (tmp_path / "o.xlsx").exists()
+
+
+# -- sheet selection (T105) -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(("dst", "delimiter"), [("csv", ","), ("tsv", "\t")])
+def test_xlsx_edge_selects_sheet(tmp_path: Path, dst: str, delimiter: str) -> None:
+    from anydoc.converters import register_tabular
+    from anydoc.core.convert import ConversionGraph
+
+    wb = Workbook()
+    wb.active.title = "first"  # type: ignore[union-attr]
+    wb.active.append(["a", 1])  # type: ignore[union-attr]
+    second = wb.create_sheet("second")
+    second.append(["b", 2])
+    src = tmp_path / "two.xlsx"
+    wb.save(src)
+    g = ConversionGraph()
+    register_tabular(g)
+    edge = next(c for c in g.converters() if c.src == "xlsx" and c.dst == dst)
+    assert edge.single_part == "sheet" and edge.part_func is not None
+    edge.part_func(src, tmp_path / f"s2.{dst}", 1)
+    assert (tmp_path / f"s2.{dst}").read_text(encoding="utf-8") == f"b{delimiter}2\n"
+    edge.func(src, tmp_path / f"s1.{dst}")
+    assert (tmp_path / f"s1.{dst}").read_text(encoding="utf-8") == f"a{delimiter}1\n"

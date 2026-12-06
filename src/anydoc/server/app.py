@@ -42,7 +42,9 @@ from anydoc.core.errors import (
 from anydoc.core.registry import registry
 from anydoc.server.auth import ApiKeyAuthenticator, ApiKeyMiddleware
 from anydoc.server.conversions import (
+    PART_PARAMS,
     ConvertedFile,
+    InvalidPartSelectionError,
     UnknownTargetError,
     conversion_targets,
     convert_document,
@@ -91,6 +93,7 @@ _ERROR_STATUS: tuple[tuple[type[AnyDocError], int, str], ...] = (
     (SessionLimitError, 429, "too_many_sessions"),
     (PartNotFoundError, 404, "part_not_found"),
     (UnknownTargetError, 400, "unknown_target"),
+    (InvalidPartSelectionError, 400, "invalid_part_selection"),
     (InvalidOperationError, 400, "invalid_operation"),
     (NothingToUndoError, 409, "nothing_to_undo"),
     (NothingToRedoError, 409, "nothing_to_redo"),
@@ -275,6 +278,13 @@ class ConversionTargetInfo(BaseModel):
             "(the rest of a longer document is left out); null when everything is."
         ),
     )
+    part_param: str | None = Field(
+        default=None,
+        description=(
+            "Query parameter of `/convert` that selects other parts (`pages`, `sheet`, "
+            "`frames`; e.g. `pages=all` gives every page as a ZIP); null when not applicable."
+        ),
+    )
     url: str = Field(description="Conversion URL (`GET` downloads, `POST` opens a session).")
 
 
@@ -398,6 +408,52 @@ _TargetQuery = Annotated[
         description="Target format id or file extension (e.g. `pdf`, `md`, `jpg`).",
     ),
 ]
+
+
+_SELECTION_RULES = "`all`, 1-based numbers and ranges separated by commas (`2`, `1-3,5`, `4-`)"
+_PagesQuery = Annotated[
+    str | None,
+    Query(
+        min_length=1,
+        max_length=256,
+        description=f"Pages to convert for page targets (PDF → image): {_SELECTION_RULES}.",
+    ),
+]
+_SheetQuery = Annotated[
+    str | None,
+    Query(
+        min_length=1,
+        max_length=256,
+        description=(
+            f"Sheets to convert for sheet targets (XLSX → CSV/TSV): {_SELECTION_RULES}, "
+            "or a sheet name."
+        ),
+    ),
+]
+_FramesQuery = Annotated[
+    str | None,
+    Query(
+        min_length=1,
+        max_length=256,
+        description=(
+            f"Frames to convert for single-frame image targets (GIF → PNG): {_SELECTION_RULES}."
+        ),
+    ),
+]
+
+
+def _part_selection(
+    pages: str | None, sheet: str | None, frames: str | None
+) -> tuple[str | None, str | None]:
+    """Return the (selection, unit) given by the mutually exclusive selection parameters."""
+    given = [
+        (value, unit)
+        for value, unit in ((pages, "page"), (sheet, "sheet"), (frames, "frame"))
+        if value is not None
+    ]
+    if len(given) > 1:
+        raise InvalidPartSelectionError("Give only one of pages=, sheet= and frames=")
+    return given[0] if given else (None, None)
 
 
 def _error(status_code: int, code: str, message: str) -> JSONResponse:
@@ -852,6 +908,7 @@ def create_app(
                 available=t.available,
                 requires=list(t.requires),
                 single_part=t.single_part or None,
+                part_param=PART_PARAMS.get(t.single_part) if t.single_part else None,
                 url=f"/docs/{record.id}/convert?to={t.format}",
             )
             for t in conversion_targets(record.format)
@@ -866,11 +923,13 @@ def create_app(
             "X-Conversion-Partial": str(result.partial).lower(),
             "X-Content-Type-Options": "nosniff",
         }
-        if result.partial:
+        if result.partial or result.parts:
             headers["X-Conversion-Part-Unit"] = result.part_unit
-            headers["X-Conversion-Parts-Converted"] = "1"
+            headers["X-Conversion-Parts-Converted"] = str(len(result.parts) or 1)
             if result.parts_total is not None:
                 headers["X-Conversion-Parts-Total"] = str(result.parts_total)
+        if result.archive:
+            headers["X-Conversion-Archive"] = "zip"
         return headers
 
     @app.get(
@@ -885,16 +944,35 @@ def create_app(
             **_errors(400, 404, 415, 422, 501),
         },
     )
-    def convert(record: _RecordDep, target: _TargetQuery) -> FileResponse:
+    def convert(
+        record: _RecordDep,
+        target: _TargetQuery,
+        pages: _PagesQuery = None,
+        sheet: _SheetQuery = None,
+        frames: _FramesQuery = None,
+    ) -> FileResponse:
         """Convert the document and download the result.
 
         The cheapest converter chain is used (see `/conversions`); the result is cached
-        for the session. Targets that hold a single page or sheet get only the first one
-        (PDF → image, XLSX → CSV/TSV): the response then carries
-        `X-Conversion-Partial: true` with `X-Conversion-Part-Unit` and
+        for the session. Targets that hold a single page, sheet or frame (PDF → image,
+        XLSX → CSV/TSV, GIF → PNG) get only the first one by default: the response then
+        carries `X-Conversion-Partial: true` with `X-Conversion-Part-Unit` and
         `X-Conversion-Parts-Total`, so a successful download is not the whole document.
+
+        `pages=`, `sheet=` or `frames=` (see `part_param` in `/conversions`) choose the
+        parts instead: one part is returned as a file of the target format, several
+        (e.g. `pages=all`) as a ZIP archive (`X-Conversion-Archive: zip`) with one file
+        per part. `X-Conversion-Parts-Converted` counts the parts converted.
         """
-        result = convert_document(record.path, record.format, target, filename=record.filename)
+        parts, unit = _part_selection(pages, sheet, frames)
+        result = convert_document(
+            record.path,
+            record.format,
+            target,
+            filename=record.filename,
+            parts=parts,
+            part_unit=unit,
+        )
         return FileResponse(
             result.path,
             media_type=result.media_type,
@@ -910,14 +988,37 @@ def create_app(
         responses=_errors(400, 404, 413, 415, 422, 429, 501, 507),
     )
     def convert_to_session(
-        record: _RecordDep, target: _TargetQuery, response: Response
+        record: _RecordDep,
+        target: _TargetQuery,
+        response: Response,
+        pages: _PagesQuery = None,
+        sheet: _SheetQuery = None,
+        frames: _FramesQuery = None,
     ) -> DocumentInfo:
         """Convert the document and open the result as a new document session.
 
         The new session can be viewed, converted or downloaded like an upload; the
-        original session is left unchanged.
+        original session is left unchanged. `pages=`/`sheet=`/`frames=` choose the part
+        to convert, but must select exactly one: a ZIP of several parts cannot be opened
+        as a session.
         """
-        result = convert_document(record.path, record.format, target, filename=record.filename)
+        parts, unit = _part_selection(pages, sheet, frames)
+        if parts is not None and parts.strip().lower() in ("all", "*"):
+            raise InvalidPartSelectionError(
+                "A session holds one document: select a single part, or download several with GET"
+            )
+        result = convert_document(
+            record.path,
+            record.format,
+            target,
+            filename=record.filename,
+            parts=parts,
+            part_unit=unit,
+        )
+        if result.archive:
+            raise InvalidPartSelectionError(
+                "A session holds one document: select a single part, or download several with GET"
+            )
         with result.path.open("rb") as handle:
             created = sessions.create(result.filename, handle)
         response.headers["Location"] = f"/docs/{created.id}"

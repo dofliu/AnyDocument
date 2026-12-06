@@ -12,7 +12,7 @@ from typing import Any
 
 from openpyxl import Workbook
 
-from anydoc.core.convert import ConversionGraph, Converter, graph
+from anydoc.core.convert import ConversionGraph, Converter, PartFunc, graph
 from anydoc.core.errors import CorruptFileError
 from anydoc.formats.csv import CsvHandler
 from anydoc.formats.xlsx import XlsxDocument, XlsxHandler
@@ -391,11 +391,33 @@ def register_tabular(target: ConversionGraph | None = None) -> None:
     """Register XLSX/CSV/TSV/JSON converters on ``target`` (default: global graph)."""
     g = target if target is not None else graph
 
-    def add(src: str, dst: str, fn: Callable[[Path, Path], Any], single_part: str = "") -> None:
+    def add(
+        src: str,
+        dst: str,
+        fn: Callable[[Path, Path], Any],
+        single_part: str = "",
+        part_fn: Callable[[Path, Path, int], Any] | None = None,
+    ) -> None:
         def func(s: Path, d: Path) -> None:
             fn(s, d)
 
-        g.add(Converter(src, dst, func, name=f"{src}->{dst}", single_part=single_part))
+        part_func: PartFunc | None = None
+        if part_fn is not None:
+            selected = part_fn
+
+            def part_func(s: Path, d: Path, i: int) -> None:
+                selected(s, d, i)
+
+        g.add(
+            Converter(
+                src,
+                dst,
+                func,
+                name=f"{src}->{dst}",
+                single_part=single_part,
+                part_func=part_func,
+            )
+        )
 
     for delim_fmt, delim in (("csv", ","), ("tsv", "\t")):
         # A graph edge yields a single file: the first sheet. Use xlsx_to_csv_files for all.
@@ -404,6 +426,7 @@ def register_tabular(target: ConversionGraph | None = None) -> None:
             delim_fmt,
             lambda s, d, dl=delim: xlsx_to_csv(s, d, delimiter=dl),  # type: ignore[misc]
             single_part="sheet",
+            part_fn=lambda s, d, i, dl=delim: xlsx_to_csv(s, d, sheet=i, delimiter=dl),  # type: ignore[misc]
         )
         add(delim_fmt, "xlsx", csv_to_xlsx)
         add(delim_fmt, "json", csv_to_json)
