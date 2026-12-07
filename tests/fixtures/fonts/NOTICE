@@ -1,0 +1,15 @@
+Droid Sans Fallback（子集）
+
+`DroidSansFallback-subset.ttf` 是 Google「Droid Sans Fallback」的子集，只收錄
+PDF 測試樣本（`測試文件` 與樣本正文）需要的字形，讓頁面渲染不依賴系統是否安裝
+中日韓字型。
+
+Digitized data copyright Google Corporation © 2006
+Copyright © 2006, 2007, 2008, 2009, 2010 Google Corp.
+Droid is a trademark of Google Corp.
+
+Licensed under the Apache License, Version 2.0. The full license text is in
+`LICENSE-Apache-2.0` in this directory.
+
+來源：https://android.googlesource.com/platform/frameworks/base/
+（Debian 套件 fonts-droid-fallback 所附的 DroidSansFallbackFull.ttf）

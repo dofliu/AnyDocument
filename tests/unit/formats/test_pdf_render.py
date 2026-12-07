@@ -71,6 +71,27 @@ def test_render_has_content_and_white_background(sample: Sample) -> None:
     assert lo < 128  # dark text was drawn
 
 
+def test_sample_cjk_font_is_embedded(sample: Sample) -> None:
+    """Chinese glyphs are embedded, so rendering does not depend on host fonts."""
+    from pypdf import PdfReader
+
+    reader = PdfReader(str(sample("pdf")))
+    fonts = reader.pages[0]["/Resources"]["/Font"].get_object()
+    embedded = False
+    for font in fonts.values():
+        obj = font.get_object()
+        candidates = [obj]
+        for descendant in obj.get("/DescendantFonts") or []:
+            candidates.append(descendant.get_object())
+        for cand in candidates:
+            descriptor = cand.get("/FontDescriptor")
+            if descriptor is not None and any(
+                str(key).startswith("/FontFile") for key in descriptor.get_object()
+            ):
+                embedded = True
+    assert embedded
+
+
 def test_render_saves_to_path(sample: Sample, tmp_path: Path) -> None:
     out = tmp_path / "page.png"
     data = _open(sample).render_page(0, path=out)
