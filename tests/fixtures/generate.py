@@ -130,20 +130,31 @@ def make_pptx() -> bytes:
     return buf.getvalue()
 
 
+# Subset of Droid Sans Fallback (Apache-2.0). See tests/fixtures/fonts/NOTICE.
+_SAMPLE_CJK_FONT = Path(__file__).parent / "fonts" / "DroidSansFallback-subset.ttf"
+_SAMPLE_CJK_NAME = "AnyDocSampleCJK"
+
+
 def make_pdf() -> bytes:
-    """Two-page PDF with extractable Chinese (CID font, UniGB encoding) and English text."""
+    """Two-page PDF with extractable Traditional Chinese and English text.
+
+    Chinese is drawn with an embedded subset of Droid Sans Fallback. Reportlab's
+    built-in ``STSong-Light`` CID font does not embed glyph outlines, so pdfium
+    paints a blank page unless the host already has a substitutable CJK face.
+    """
     from reportlab.lib.pagesizes import A4
     from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+    from reportlab.pdfbase.ttfonts import TTFont
     from reportlab.pdfgen import canvas
 
-    pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+    if _SAMPLE_CJK_NAME not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont(_SAMPLE_CJK_NAME, str(_SAMPLE_CJK_FONT)))
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=A4)
     c.setTitle(TITLE)
-    c.setFont("STSong-Light", 18)
+    c.setFont(_SAMPLE_CJK_NAME, 18)
     c.drawString(72, 760, TITLE)
-    c.setFont("STSong-Light", 12)
+    c.setFont(_SAMPLE_CJK_NAME, 12)
     c.drawString(72, 730, BODY)
     c.showPage()
     c.setFont("Helvetica", 12)
