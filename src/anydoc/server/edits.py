@@ -41,12 +41,13 @@ from pydantic import (
     Field,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 import anydoc
 from anydoc.core.errors import AnyDocError, OperationNotSupportedError, SecurityLimitError
 from anydoc.core.model import Document
-from anydoc.formats.pptx.shapes import SHAPE_KINDS, to_emu
+from anydoc.formats.pptx.shapes import SHAPE_KINDS, find_shape, to_emu
 from anydoc.formats.xlsx.edit import get_sheet
 
 __all__ = [
@@ -55,6 +56,9 @@ __all__ = [
     "MAX_DXF_HANDLES",
     "MAX_DXF_TEXT",
     "MAX_OPERATIONS",
+    "MAX_PPTX_TABLE_CELLS",
+    "MAX_PPTX_TABLE_COLS",
+    "MAX_PPTX_TABLE_ROWS",
     "MAX_PPTX_TEXT",
     "MAX_XLSX_CELLS",
     "VERSIONS_DIR_NAME",
@@ -942,6 +946,141 @@ class _PptxZOrder(_PptxShape):
     )
 
 
+MAX_PPTX_TABLE_ROWS = 1000
+"""Most rows a PPTX table may have after an edit operation."""
+
+MAX_PPTX_TABLE_COLS = 100
+"""Most columns a PPTX table may have after an edit operation."""
+
+MAX_PPTX_TABLE_CELLS = 10_000
+"""Most cells (rows x columns) a PPTX table may have after an edit operation."""
+
+_PptxCell = Annotated[str, Field(max_length=MAX_PPTX_TEXT)] | int | float | bool | None
+_PptxRow = Annotated[list[_PptxCell], Field(max_length=MAX_PPTX_TABLE_COLS)]
+_PptxTableIndex = Annotated[int, Field(ge=0, lt=MAX_PPTX_TABLE_ROWS, description="0-based.")]
+_PptxIndexes = (
+    _PptxTableIndex
+    | Annotated[list[_PptxTableIndex], Field(min_length=1, max_length=MAX_PPTX_TABLE_ROWS)]
+    | None
+)
+
+
+def _pptx_check_cells(values: list[Any]) -> list[Any]:
+    """Limit the total text written by one table operation to ``MAX_PPTX_TEXT``."""
+    flat = [v for row in values for v in row] if values and isinstance(values[0], list) else values
+    if sum(len(v) for v in flat if isinstance(v, str)) > MAX_PPTX_TEXT:
+        raise ValueError(f"cell text is longer than {MAX_PPTX_TEXT} characters in total")
+    return values
+
+
+_PptxData = Annotated[
+    list[_PptxRow],
+    Field(max_length=MAX_PPTX_TABLE_ROWS, description="Rows of cell values."),
+    AfterValidator(_pptx_check_cells),
+]
+
+
+class _PptxAddTable(_Params):
+    slide: _PptxSlide
+    left: _PptxLength
+    top: _PptxLength
+    width: _PptxLength
+    data: _PptxData | None = Field(
+        default=None, description="Rows of values; the first is the header when header=true."
+    )
+    rows: int | None = Field(default=None, ge=1, le=MAX_PPTX_TABLE_ROWS)
+    cols: int | None = Field(default=None, ge=1, le=MAX_PPTX_TABLE_COLS)
+    height: _PptxLength | None = Field(default=None, description="Default: standard row height.")
+    header: bool = True
+    banded: bool = True
+    first_col: bool = False
+    col_widths: Annotated[list[_PptxLength], Field(max_length=MAX_PPTX_TABLE_COLS)] | None = None
+    size: float | None = Field(default=None, gt=0, le=4000, description="Points.")
+    font: str | None = Field(default=None, min_length=1, max_length=100)
+    align: _PptxAlign | None = None
+
+    @model_validator(mode="after")
+    def _shape(self) -> _PptxAddTable:
+        if self.data is None and (self.rows is None or self.cols is None):
+            raise ValueError("give data, or both rows and cols")
+        return self
+
+
+class _PptxTableCell(_PptxShape):
+    row: _PptxTableIndex
+    col: _PptxTableIndex
+    value: _PptxCell = Field(description="Cell text; numbers are written as text, null clears.")
+
+
+class _PptxTableData(_PptxShape):
+    data: _PptxData = Field(min_length=1)
+    start_row: _PptxTableIndex = 0
+    start_col: _PptxTableIndex = 0
+    resize: bool = Field(default=False, description="Grow the table to fit the data.")
+
+
+class _PptxInsertRow(_PptxShape):
+    index: _PptxTableIndex | None = Field(
+        default=None, description="Insert before; append if omitted."
+    )
+    values: Annotated[list[_PptxCell], Field(max_length=MAX_PPTX_TABLE_COLS)] | None = None
+
+
+class _PptxInsertColumn(_PptxShape):
+    index: _PptxTableIndex | None = Field(
+        default=None, description="Insert before; append if omitted."
+    )
+    values: (
+        Annotated[
+            list[_PptxCell],
+            Field(max_length=MAX_PPTX_TABLE_ROWS),
+            AfterValidator(_pptx_check_cells),
+        ]
+        | None
+    ) = None
+    width: _PptxLength | None = Field(default=None, description="Default: the neighbour's width.")
+
+
+class _PptxTableLine(_PptxShape):
+    index: _PptxTableIndex
+
+
+class _PptxColumnWidth(_PptxShape):
+    col: _PptxTableIndex
+    width: _PptxLength
+
+
+class _PptxRowHeight(_PptxShape):
+    row: _PptxTableIndex
+    height: _PptxLength
+
+
+class _PptxMergeCells(_PptxShape):
+    row1: _PptxTableIndex
+    col1: _PptxTableIndex
+    row2: _PptxTableIndex
+    col2: _PptxTableIndex
+
+
+class _PptxUnmergeCells(_PptxShape):
+    row: _PptxTableIndex
+    col: _PptxTableIndex
+
+
+class _PptxFormatCells(_PptxFont, _PptxShape):
+    rows: _PptxIndexes = Field(default=None, description="Row index or list; all when omitted.")
+    cols: _PptxIndexes = Field(default=None, description="Column index or list; all when omitted.")
+    align: _PptxAlign | None = None
+    anchor: Literal["top", "middle", "bottom"] | None = None
+    fill: _PptxColorOrNone | None = None
+
+
+class _PptxTableOptions(_PptxShape):
+    header: bool | None = Field(default=None, description="Emphasise the first row.")
+    banded: bool | None = Field(default=None, description="Banded rows.")
+    first_col: bool | None = Field(default=None, description="Emphasise the first column.")
+
+
 # -- DXF parameters -------------------------------------------------------------------
 
 MAX_DXF_TEXT = 100_000
@@ -1598,7 +1737,94 @@ _PPTX_OPERATIONS: tuple[tuple[str, str, type[BaseModel]], ...] = (
     ("set_geometry", "Move, resize or rotate a shape.", _PptxGeometry),
     ("delete_shape", "Delete a shape.", _PptxShape),
     ("set_z_order", "Bring a shape to front/back or a stacking position.", _PptxZOrder),
+    ("add_table", "Add a table from rows of values or an empty rows x cols grid.", _PptxAddTable),
+    ("set_table_cell", "Set the text of one table cell.", _PptxTableCell),
+    ("set_table_data", "Write a block of values into a table.", _PptxTableData),
+    ("insert_table_row", "Insert a table row (copies its neighbour's format).", _PptxInsertRow),
+    ("delete_table_row", "Delete a table row.", _PptxTableLine),
+    (
+        "insert_table_column",
+        "Insert a table column (copies its neighbour's format).",
+        _PptxInsertColumn,
+    ),
+    ("delete_table_column", "Delete a table column.", _PptxTableLine),
+    ("set_table_column_width", "Set the width of a table column.", _PptxColumnWidth),
+    ("set_table_row_height", "Set the minimum height of a table row.", _PptxRowHeight),
+    ("merge_table_cells", "Merge the rectangle between two table cells.", _PptxMergeCells),
+    ("unmerge_table_cells", "Split a merged table region.", _PptxUnmergeCells),
+    ("format_table_cells", "Format table cells (font, alignment, fill).", _PptxFormatCells),
+    (
+        "set_table_options",
+        "Toggle header row, banded rows and first-column emphasis.",
+        _PptxTableOptions,
+    ),
 )
+
+
+def _pptx_check_table(rows: int, cols: int) -> None:
+    """Refuse a table larger than the PPTX table limits."""
+    if rows > MAX_PPTX_TABLE_ROWS:
+        raise ValueError(f"a table may have at most {MAX_PPTX_TABLE_ROWS} rows")
+    if cols > MAX_PPTX_TABLE_COLS:
+        raise ValueError(f"a table may have at most {MAX_PPTX_TABLE_COLS} columns")
+    if rows * cols > MAX_PPTX_TABLE_CELLS:
+        raise ValueError(f"a table may have at most {MAX_PPTX_TABLE_CELLS} cells")
+
+
+def _pptx_table_size(doc: Document, slide: int, shape_id: int) -> tuple[int, int] | None:
+    """Return ``(rows, cols)`` of a table shape, or ``None`` when it is not a table.
+
+    Missing slides, shapes and non-table shapes are left to the PPTX layer, which
+    reports them with a precise message.
+    """
+    try:
+        shape = find_shape(doc.native, slide, shape_id)  # type: ignore[attr-defined]
+    except (AnyDocError, IndexError):
+        return None
+    if not getattr(shape, "has_table", False):
+        return None
+    return len(shape.table.rows), len(shape.table.columns)
+
+
+def _pptx_table_growth(doc: Document, params: BaseModel) -> None:
+    """Check that a table-creating or table-growing operation stays within limits."""
+    if isinstance(params, _PptxAddTable):
+        data = params.data or []
+        rows = params.rows if params.rows is not None else len(data)
+        cols = params.cols if params.cols is not None else max(map(len, data), default=0)
+        _pptx_check_table(rows, cols)
+        return
+    assert isinstance(params, _PptxShape)
+    size = _pptx_table_size(doc, params.slide, params.shape_id)
+    if size is None:
+        return
+    rows, cols = size
+    if isinstance(params, _PptxInsertRow):
+        rows += 1
+    elif isinstance(params, _PptxInsertColumn):
+        cols += 1
+    elif isinstance(params, _PptxTableData) and params.resize:
+        rows = max(rows, params.start_row + len(params.data))
+        cols = max(cols, params.start_col + max(map(len, params.data), default=0))
+    _pptx_check_table(rows, cols)
+
+
+_PPTX_GROWING = frozenset(
+    {"add_table", "set_table_data", "insert_table_row", "insert_table_column"}
+)
+
+
+def _pptx_apply(method: str) -> _Apply:
+    """Return the apply function of PPTX operation ``method`` (with table size checks)."""
+    inner = _pptx_call(method)
+    if method not in _PPTX_GROWING:
+        return inner
+
+    def apply(doc: Document, params: BaseModel, ctx: _Context) -> None:
+        _pptx_table_growth(doc, params)
+        inner(doc, params, ctx)
+
+    return apply
 
 
 def _dxf_call(method: str) -> _Apply:
@@ -1766,7 +1992,7 @@ _REGISTRY: dict[str, dict[str, OperationSpec]] = {
         for name, description, params, apply in _XLSX_OPERATIONS
     },
     "pptx": {
-        name: OperationSpec(name, "pptx", description, params, _pptx_call(name))
+        name: OperationSpec(name, "pptx", description, params, _pptx_apply(name))
         for name, description, params in _PPTX_OPERATIONS
     },
     "dxf": {

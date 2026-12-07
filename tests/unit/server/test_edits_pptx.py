@@ -88,6 +88,19 @@ def test_pptx_is_editable_and_lists_operations() -> None:
         "set_geometry",
         "delete_shape",
         "set_z_order",
+        "add_table",
+        "set_table_cell",
+        "set_table_data",
+        "insert_table_row",
+        "delete_table_row",
+        "insert_table_column",
+        "delete_table_column",
+        "set_table_column_width",
+        "set_table_row_height",
+        "merge_table_cells",
+        "unmerge_table_cells",
+        "format_table_cells",
+        "set_table_options",
     ]
     for spec in operation_specs("pptx"):
         assert spec.format == "pptx"

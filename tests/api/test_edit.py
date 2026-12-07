@@ -450,7 +450,7 @@ def test_operations_pptx(client: TestClient) -> None:
     doc_id = _upload(client, "a.pptx", make_pptx())
     body = client.get(f"/docs/{doc_id}/operations").json()
     assert body["format"] == "pptx" and body["editable"] is True
-    assert body["count"] == 16
+    assert body["count"] == 29
     ops = {item["op"]: item for item in body["operations"]}
     assert {"add_slide", "duplicate_slide", "set_notes", "add_textbox", "add_shape"} <= set(ops)
     assert "kind" in ops["add_shape"]["params"]["required"]
@@ -509,6 +509,58 @@ def test_edit_pptx_invalid_400_keeps_document(client: TestClient) -> None:
         assert "operations[0]" in response.json()["error"]["message"]
     assert client.get(f"/docs/{doc_id}/download").content == before
     assert client.get(f"/docs/{doc_id}/history").json()["version"] == 0
+
+
+def test_edit_pptx_table_roundtrip(client: TestClient) -> None:
+    from pptx import Presentation
+
+    from tests.fixtures.generate import make_pptx
+
+    doc_id = _upload(client, "表格.pptx", make_pptx())
+    response = _edit(
+        client,
+        doc_id,
+        _op(
+            "add_table",
+            slide=1,
+            data=[["地區", "營收"], ["北區", 120], ["南區", 95.5]],
+            left="1cm",
+            top="3cm",
+            width="12cm",
+        ),
+    )
+    assert response.status_code == 200, response.text
+    prs = Presentation(io.BytesIO(client.get(f"/docs/{doc_id}/download").content))
+    shape_id = next(int(s.shape_id) for s in prs.slides[1].shapes if s.has_table)
+    ident = {"slide": 1, "shape_id": shape_id}
+    response = _edit(
+        client,
+        doc_id,
+        _op("insert_table_row", **ident, values=["合計", 215.5]),
+        _op("merge_table_cells", **ident, row1=0, col1=0, row2=0, col2=1),
+        _op("format_table_cells", **ident, rows=0, bold=True, fill="1F4E79", align="center"),
+        _op("set_table_column_width", **ident, col=0, width="4cm"),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["version"] == 2
+    prs = Presentation(io.BytesIO(client.get(f"/docs/{doc_id}/download").content))
+    table = next(s for s in prs.slides[1].shapes if s.has_table).table
+    assert [[c.text for c in row.cells] for row in table.rows][1:] == [
+        ["北區", "120"],
+        ["南區", "95.5"],
+        ["合計", "215.5"],
+    ]
+    assert table.cell(0, 0).is_merge_origin and table.cell(0, 0).span_width == 2
+    assert table.columns[0].width == 4 * 360000
+    assert "合計" in client.get(f"/docs/{doc_id}/text", params={"format": "plain"}).text
+
+    response = _edit(client, doc_id, _op("delete_table_column", **ident, index=1))
+    assert response.status_code == 400 and _code(response) == "invalid_operation"
+    assert "unmerge first" in response.json()["error"]["message"]
+    assert client.post(f"/docs/{doc_id}/undo").status_code == 200
+    prs = Presentation(io.BytesIO(client.get(f"/docs/{doc_id}/download").content))
+    table = next(s for s in prs.slides[1].shapes if s.has_table).table
+    assert len(table.rows) == 3 and not table.cell(0, 0).is_merge_origin
 
 
 def _dxf_doc(client: TestClient, doc_id: str) -> Any:
