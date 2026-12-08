@@ -450,7 +450,7 @@ def test_operations_pptx(client: TestClient) -> None:
     doc_id = _upload(client, "a.pptx", make_pptx())
     body = client.get(f"/docs/{doc_id}/operations").json()
     assert body["format"] == "pptx" and body["editable"] is True
-    assert body["count"] == 29
+    assert body["count"] == 32
     ops = {item["op"]: item for item in body["operations"]}
     assert {"add_slide", "duplicate_slide", "set_notes", "add_textbox", "add_shape"} <= set(ops)
     assert "kind" in ops["add_shape"]["params"]["required"]
@@ -632,3 +632,69 @@ def test_edit_dxf_invalid_400_keeps_document(client: TestClient) -> None:
         assert "operations[0]" in response.json()["error"]["message"]
     assert client.get(f"/docs/{doc_id}/download").content == before
     assert client.get(f"/docs/{doc_id}/history").json()["version"] == 0
+
+
+def test_edit_pptx_chart_roundtrip(client: TestClient) -> None:
+    from pptx import Presentation
+
+    from tests.fixtures.generate import make_pptx
+
+    doc_id = _upload(client, "圖表.pptx", make_pptx())
+    response = _edit(
+        client,
+        doc_id,
+        _op(
+            "add_chart",
+            slide=1,
+            kind="column",
+            categories=["北區", "南區"],
+            series=[{"name": "營收", "values": [120, 95.5]}],
+            title="各區營收",
+            left="1cm",
+            top="3cm",
+            width="12cm",
+            height="8cm",
+        ),
+    )
+    assert response.status_code == 200, response.text
+    prs = Presentation(io.BytesIO(client.get(f"/docs/{doc_id}/download").content))
+    shape_id = next(int(s.shape_id) for s in prs.slides[1].shapes if s.has_chart)
+    ident = {"slide": 1, "shape_id": shape_id}
+    response = _edit(
+        client,
+        doc_id,
+        _op(
+            "update_chart_data",
+            **ident,
+            categories=["北區", "南區", "東區"],
+            series=[
+                {"name": "營收", "values": [130, 90, 70]},
+                {"name": "成本", "values": [1, 2, 3]},
+            ],
+        ),
+        _op("set_chart_options", **ident, legend="bottom", y_title="萬元", data_labels=True),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["version"] == 2
+    prs = Presentation(io.BytesIO(client.get(f"/docs/{doc_id}/download").content))
+    chart = next(s for s in prs.slides[1].shapes if s.has_chart).chart
+    assert list(chart.plots[0].categories) == ["北區", "南區", "東區"]
+    assert [list(s.values) for s in chart.plots[0].series] == [[130, 90, 70], [1, 2, 3]]
+    assert chart.chart_title.text_frame.text == "各區營收"
+    assert chart.value_axis.axis_title.text_frame.text == "萬元"
+
+    response = _edit(client, doc_id, _op("set_chart_options", slide=1, shape_id=2, title="x"))
+    assert response.status_code == 400 and _code(response) == "invalid_operation"
+    assert "not a chart" in response.json()["error"]["message"]
+    response = _edit(
+        client,
+        doc_id,
+        _op(
+            "update_chart_data", **ident, categories=["a"], series=[{"name": "s", "values": [True]}]
+        ),
+    )
+    assert response.status_code == 400 and _code(response) == "invalid_operation"
+    assert client.post(f"/docs/{doc_id}/undo").status_code == 200
+    prs = Presentation(io.BytesIO(client.get(f"/docs/{doc_id}/download").content))
+    chart = next(s for s in prs.slides[1].shapes if s.has_chart).chart
+    assert list(chart.plots[0].categories) == ["北區", "南區"]

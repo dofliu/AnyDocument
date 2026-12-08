@@ -39,6 +39,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    Strict,
     ValidationError,
     field_validator,
     model_validator,
@@ -56,6 +57,9 @@ __all__ = [
     "MAX_DXF_HANDLES",
     "MAX_DXF_TEXT",
     "MAX_OPERATIONS",
+    "MAX_PPTX_CHART_CATEGORIES",
+    "MAX_PPTX_CHART_POINTS",
+    "MAX_PPTX_CHART_SERIES",
     "MAX_PPTX_TABLE_CELLS",
     "MAX_PPTX_TABLE_COLS",
     "MAX_PPTX_TABLE_ROWS",
@@ -1081,6 +1085,144 @@ class _PptxTableOptions(_PptxShape):
     first_col: bool | None = Field(default=None, description="Emphasise the first column.")
 
 
+MAX_PPTX_CHART_SERIES = 100
+"""Most series a PPTX chart may have after an edit operation."""
+
+MAX_PPTX_CHART_CATEGORIES = 1000
+"""Most categories a PPTX chart may have after an edit operation."""
+
+MAX_PPTX_CHART_POINTS = 10_000
+"""Most data points (all series together) a PPTX chart may have after an edit operation."""
+
+_PptxChartFinite = Annotated[float, Strict(), Field(allow_inf_nan=False)]
+_PptxChartNumber = _PptxChartFinite | None
+_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def _pptx_check_xml_text(value: str) -> str:
+    """Refuse control characters, which cannot be stored in chart XML."""
+    if _XML_ILLEGAL.search(value):
+        raise ValueError("control characters are not allowed")
+    return value
+
+
+_PptxChartLabel = Annotated[str, Field(max_length=255), AfterValidator(_pptx_check_xml_text)]
+_PptxChartCategory = _PptxChartLabel | Annotated[int, Strict()] | _PptxChartFinite
+_PptxChartCategories = Annotated[
+    list[_PptxChartCategory],
+    Field(min_length=1, max_length=MAX_PPTX_CHART_CATEGORIES, description="Category labels."),
+]
+_PptxChartTitle = Annotated[
+    str,
+    Field(max_length=255, description="Empty string removes the title."),
+    AfterValidator(_pptx_check_xml_text),
+]
+_PptxLegend = Literal["right", "left", "top", "bottom", "corner", "none"]
+
+
+class _PptxChartSeries(_Params):
+    name: _PptxChartLabel
+    values: (
+        Annotated[list[_PptxChartNumber], Field(max_length=MAX_PPTX_CHART_CATEGORIES)] | None
+    ) = Field(default=None, description="One number (or null) per category.")
+    points: (
+        Annotated[
+            list[tuple[_PptxChartFinite, _PptxChartFinite]],
+            Field(max_length=MAX_PPTX_CHART_POINTS),
+        ]
+        | None
+    ) = Field(default=None, description="[x, y] pairs; scatter charts only.")
+
+    @model_validator(mode="after")
+    def _one_kind(self) -> _PptxChartSeries:
+        if (self.values is None) == (self.points is None):
+            raise ValueError(f"series {self.name!r}: give either values or points")
+        return self
+
+    def data(self) -> list[Any]:
+        """Return the values (category charts) or ``(x, y)`` pairs (scatter charts)."""
+        return list(self.points) if self.points is not None else list(self.values or [])
+
+
+class _PptxChartData(_Params):
+    categories: _PptxChartCategories | None = Field(
+        default=None, description="Required except for scatter charts."
+    )
+    series: list[_PptxChartSeries] = Field(min_length=1, max_length=MAX_PPTX_CHART_SERIES)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> _PptxChartData:
+        scatter = {s.points is not None for s in self.series}
+        if len(scatter) > 1:
+            raise ValueError("series must all use values, or all use points")
+        if True in scatter:
+            if self.categories is not None:
+                raise ValueError("scatter series take points, not categories")
+        elif self.categories is None:
+            raise ValueError("categories are required with series values")
+        total = sum(len(s.data()) for s in self.series)
+        if total > MAX_PPTX_CHART_POINTS:
+            raise ValueError(f"a chart may have at most {MAX_PPTX_CHART_POINTS} data points")
+        return self
+
+    @property
+    def scatter(self) -> bool:
+        """Whether the series are scatter ``points``."""
+        return self.series[0].points is not None
+
+    def pairs(self) -> list[tuple[str, list[Any]]]:
+        """Return the series as ``(name, data)`` pairs for the PPTX layer."""
+        return [(s.name, s.data()) for s in self.series]
+
+    def labels(self) -> list[Any] | None:
+        """Return the categories; mixed text and numbers are all written as text."""
+        if self.categories is None or all(isinstance(c, str) for c in self.categories):
+            return self.categories
+        if any(isinstance(c, str) for c in self.categories):
+            return [str(c) for c in self.categories]
+        return self.categories
+
+
+class _PptxChartStyle(_Params):
+    title: _PptxChartTitle | None = None
+    x_title: _PptxChartTitle | None = Field(default=None, description="Category axis title.")
+    y_title: _PptxChartTitle | None = Field(default=None, description="Value axis title.")
+    data_labels: bool | None = None
+    number_format: (
+        Annotated[str, Field(min_length=1, max_length=100), AfterValidator(_pptx_check_xml_text)]
+        | None
+    ) = Field(default=None, description='Data label format, e.g. "0.0%".')
+    colors: (
+        Annotated[list[_PptxColor], Field(min_length=1, max_length=MAX_PPTX_CHART_CATEGORIES)]
+        | None
+    ) = Field(default=None, description="Series colours in order (pie/doughnut: slices).")
+
+
+class _PptxAddChart(_PptxChartStyle, _PptxChartData, _PptxBox):
+    slide: _PptxSlide
+    kind: Literal["column", "bar", "line", "area", "pie", "doughnut", "radar", "scatter"]
+    stacking: Literal["none", "stacked", "percent"] = Field(
+        default="none", description="column, bar, line and area charts only."
+    )
+    legend: _PptxLegend = "right"
+
+    @model_validator(mode="after")
+    def _matches_kind(self) -> _PptxAddChart:
+        if (self.kind == "scatter") != self.scatter:
+            raise ValueError(
+                "scatter charts take series points; other kinds take categories and values"
+            )
+        return self
+
+
+class _PptxChartOptions(_PptxChartStyle, _PptxShape):
+    legend: _PptxLegend | None = Field(default=None, description='"none" hides the legend.')
+
+
+class _PptxUpdateChart(_PptxChartData, _PptxShape):
+    pass
+
+
 # -- DXF parameters -------------------------------------------------------------------
 
 MAX_DXF_TEXT = 100_000
@@ -1707,17 +1849,7 @@ def _pptx_call(method: str) -> _Apply:
     the needed placeholder as a plain :class:`AnyDocError`; those become invalid
     operations that name the failing step.
     """
-    inner = _call(method)
-
-    def apply(doc: Document, params: BaseModel, ctx: _Context) -> None:
-        try:
-            inner(doc, params, ctx)
-        except AnyDocError as exc:
-            if type(exc) not in (AnyDocError, OperationNotSupportedError):
-                raise
-            raise ValueError(str(exc)) from exc
-
-    return apply
+    return _pptx_wrap(_call(method))
 
 
 _PPTX_OPERATIONS: tuple[tuple[str, str, type[BaseModel]], ...] = (
@@ -1758,6 +1890,13 @@ _PPTX_OPERATIONS: tuple[tuple[str, str, type[BaseModel]], ...] = (
         "Toggle header row, banded rows and first-column emphasis.",
         _PptxTableOptions,
     ),
+    ("add_chart", "Add a native chart (column, bar, line, pie, scatter…).", _PptxAddChart),
+    (
+        "set_chart_options",
+        "Set chart titles, axis titles, legend, data labels and colours.",
+        _PptxChartOptions,
+    ),
+    ("update_chart_data", "Replace a chart's categories and series.", _PptxUpdateChart),
 )
 
 
@@ -1814,8 +1953,66 @@ _PPTX_GROWING = frozenset(
 )
 
 
+def _pptx_add_chart(doc: Document, params: BaseModel, _: _Context) -> None:
+    assert isinstance(params, _PptxAddChart)
+    options = params.model_dump(
+        exclude_unset=True,
+        include={"title", "x_title", "y_title", "stacking", "data_labels", "number_format"},
+    )
+    if params.colors is not None:
+        options["colors"] = params.colors
+    doc.add_chart(  # type: ignore[attr-defined]
+        params.slide,
+        params.kind,
+        params.labels(),
+        params.pairs(),
+        left=params.left,
+        top=params.top,
+        width=params.width,
+        height=params.height,
+        legend=None if params.legend == "none" else params.legend,
+        **options,
+    )
+
+
+def _pptx_update_chart(doc: Document, params: BaseModel, _: _Context) -> None:
+    assert isinstance(params, _PptxUpdateChart)
+    kind = doc.chart_info(params.slide, params.shape_id).kind  # type: ignore[attr-defined]
+    if (kind == "scatter") != params.scatter:
+        raise ValueError(
+            "scatter charts take series points; other charts take categories and values"
+        )
+    if kind == "pie" and len(params.series) != 1:
+        raise ValueError("A pie chart takes exactly one series")
+    doc.update_chart_data(  # type: ignore[attr-defined]
+        params.slide, params.shape_id, params.labels(), params.pairs()
+    )
+
+
+def _pptx_wrap(inner: _Apply) -> _Apply:
+    """Report plain PPTX-layer errors (missing chart, wrong shape…) as invalid operations."""
+
+    def apply(doc: Document, params: BaseModel, ctx: _Context) -> None:
+        try:
+            inner(doc, params, ctx)
+        except AnyDocError as exc:
+            if type(exc) not in (AnyDocError, OperationNotSupportedError):
+                raise
+            raise ValueError(str(exc)) from exc
+
+    return apply
+
+
+_PPTX_CUSTOM: dict[str, _Apply] = {
+    "add_chart": _pptx_wrap(_pptx_add_chart),
+    "update_chart_data": _pptx_wrap(_pptx_update_chart),
+}
+
+
 def _pptx_apply(method: str) -> _Apply:
     """Return the apply function of PPTX operation ``method`` (with table size checks)."""
+    if method in _PPTX_CUSTOM:
+        return _PPTX_CUSTOM[method]
     inner = _pptx_call(method)
     if method not in _PPTX_GROWING:
         return inner

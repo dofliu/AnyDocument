@@ -101,6 +101,9 @@ def test_pptx_is_editable_and_lists_operations() -> None:
         "unmerge_table_cells",
         "format_table_cells",
         "set_table_options",
+        "add_chart",
+        "set_chart_options",
+        "update_chart_data",
     ]
     for spec in operation_specs("pptx"):
         assert spec.format == "pptx"
