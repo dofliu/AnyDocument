@@ -450,7 +450,7 @@ def test_operations_pptx(client: TestClient) -> None:
     doc_id = _upload(client, "a.pptx", make_pptx())
     body = client.get(f"/docs/{doc_id}/operations").json()
     assert body["format"] == "pptx" and body["editable"] is True
-    assert body["count"] == 32
+    assert body["count"] == 41
     ops = {item["op"]: item for item in body["operations"]}
     assert {"add_slide", "duplicate_slide", "set_notes", "add_textbox", "add_shape"} <= set(ops)
     assert "kind" in ops["add_shape"]["params"]["required"]
@@ -698,3 +698,61 @@ def test_edit_pptx_chart_roundtrip(client: TestClient) -> None:
     prs = Presentation(io.BytesIO(client.get(f"/docs/{doc_id}/download").content))
     chart = next(s for s in prs.slides[1].shapes if s.has_chart).chart
     assert list(chart.plots[0].categories) == ["北區", "南區"]
+
+
+# -- PPTX layouts, backgrounds, themes and slide size (T106c) ----------------------------
+
+
+def test_edit_pptx_theme_layout_and_size(client: TestClient) -> None:
+    from pptx import Presentation
+
+    from tests.fixtures.generate import make_pptx
+
+    doc_id = _upload(client, "簡報.pptx", make_pptx())
+    donor = _upload(client, "範本.pptx", make_pptx())
+    table = _upload(client, "c.csv", b"a\n1\n")
+    response = _edit(
+        client,
+        donor,
+        _op("set_theme_colors", colors={"accent1": "7030A0"}),
+        _op("set_theme_fonts", major="Garamond", minor="Verdana"),
+    )
+    assert response.status_code == 200, response.text
+
+    response = _edit(
+        client,
+        doc_id,
+        _op("apply_theme", document=donor),
+        _op("set_slide_layout", slide=1, layout="Two Content"),
+        _op("rename_layout", layout="Two Content", name="雙欄"),
+        _op("remove_unused_layouts"),
+        _op("set_background", color="FFF2CC", slide=0),
+        _op("set_master_text_style", kind="title", size=40, bold=True),
+        _op("set_slide_size", size="16:9"),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["version"] == 1
+    prs = Presentation(io.BytesIO(client.get(f"/docs/{doc_id}/download").content))
+    assert (int(prs.slide_width), int(prs.slide_height)) == (12192000, 6858000)
+    assert [layout.name for layout in prs.slide_layouts] == ["Title Slide", "雙欄"]
+    assert prs.slides[1].slide_layout.name == "雙欄"
+    assert prs.slides[1].shapes.title.text == "第二頁"
+    fill = prs.slides[0].background.fill
+    assert str(fill.fore_color.rgb) == "FFF2CC"
+    theme = prs.slide_master.part.part_related_by(
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"
+    ).blob.decode()
+    assert "7030A0" in theme and "Garamond" in theme and "Verdana" in theme
+    text = client.get(f"/docs/{doc_id}/text", params={"format": "plain"}).text
+    assert "第二頁" in text
+
+    response = _edit(client, doc_id, _op("apply_theme", document=MISSING))
+    assert response.status_code == 404
+    response = _edit(client, doc_id, _op("apply_theme", document=table))
+    assert response.status_code == 400 and _code(response) == "invalid_operation"
+    response = _edit(client, doc_id, _op("set_background", color="none"))
+    assert response.status_code == 400 and _code(response) == "invalid_operation"
+
+    assert client.post(f"/docs/{doc_id}/undo").status_code == 200
+    prs = Presentation(io.BytesIO(client.get(f"/docs/{doc_id}/download").content))
+    assert int(prs.slide_width) == 9144000 and len(prs.slide_layouts) == 11

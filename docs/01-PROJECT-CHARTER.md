@@ -104,7 +104,7 @@ Microsoft Office、Acrobat、AutoCAD 各自累積了數十年、數千項功能�
 | 新增/刪除/複製/重新排序投影片 | P0 | ✅ | T070 |
 | 文字方塊、圖片、圖形編輯 | P1 | ✅ | T071 |
 | 表格與圖表 | P1 | ✅ | T072（API 編輯操作：表格 T106a、圖表 T106b） |
-| 版面配置 / 母片套用 | P2 | ✅ | T073 |
+| 版面配置 / 母片套用 | P2 | ✅ | T073（API 編輯操作：T106c） |
 | 備忘稿編輯 | P1 | ✅ | T070 |
 | 匯出 PDF / 影像 | P0 | 🟨 | T032（PDF 完成）, T033（影像完成）, T036（縮圖完成） |
 
@@ -145,7 +145,7 @@ Microsoft Office、Acrobat、AutoCAD 各自累積了數十年、數千項功能�
 | 統一文字擷取 | P0 | ✅ | T030 |
 | 轉換圖 / 任意轉換 | P0 | 🟨 | T031（引擎完成）、T032（Office/ODF→PDF）、T033（PDF↔影像）、T034（DOCX↔Markdown/HTML）、T035（XLSX/CSV/TSV/JSON）、T037（影像直接互轉） |
 | 縮圖 | P1 | ✅ | T036 |
-| REST API 服務 | P1 | 🟨 | T100（骨架：健康檢查/上傳/工作階段/下載/OpenAPI 完成）、T101（檢視：info/parts/text/render 完成）、T102（轉換：conversions 清單、GET 下載/POST 另開工作階段完成）、T103a（編輯：操作 JSON + undo/redo 版本快照，PDF 操作完成）、T103b（DOCX 34 種編輯操作完成）、T103c（XLSX 36 種編輯操作完成）、T103d（PPTX 16 種編輯操作完成）、T103e（DXF 27 種編輯操作完成，編輯端點 T103 全部完成）、T104a（上傳安全：ZIP bomb 防護、巨集剝除、MIME 驗證完成）、T104b（資源上限：儲存配額 507、工作階段數 429、每 IP 速率限制完成）、T104c（API 驗證：選用 API 金鑰、Bearer/X-API-Key、loopback 開發模式完成）、T105（多部件轉換：pages=/sheet=/frames= 選擇，多部件打包 ZIP 完成）、T106a（PPTX 表格 13 種編輯操作完成）、T106b（PPTX 圖表 3 種編輯操作完成，PPTX 共 32 種；版面/佈景主題待 T106c） |
+| REST API 服務 | P1 | 🟨 | T100（骨架：健康檢查/上傳/工作階段/下載/OpenAPI 完成）、T101（檢視：info/parts/text/render 完成）、T102（轉換：conversions 清單、GET 下載/POST 另開工作階段完成）、T103a（編輯：操作 JSON + undo/redo 版本快照，PDF 操作完成）、T103b（DOCX 34 種編輯操作完成）、T103c（XLSX 36 種編輯操作完成）、T103d（PPTX 16 種編輯操作完成）、T103e（DXF 27 種編輯操作完成，編輯端點 T103 全部完成）、T104a（上傳安全：ZIP bomb 防護、巨集剝除、MIME 驗證完成）、T104b（資源上限：儲存配額 507、工作階段數 429、每 IP 速率限制完成）、T104c（API 驗證：選用 API 金鑰、Bearer/X-API-Key、loopback 開發模式完成）、T105（多部件轉換：pages=/sheet=/frames= 選擇，多部件打包 ZIP 完成）、T106a（PPTX 表格 13 種編輯操作完成）、T106b（PPTX 圖表 3 種編輯操作完成，PPTX 共 32 種）、T106c（PPTX 版面配置/背景/母片文字樣式/佈景主題/投影片尺寸 9 種編輯操作完成，PPTX 共 41 種，T106 全部完成） |
 | 全文搜尋 | P2 | ⬜ | T090 |
 | 文件比較 (diff) | P2 | ⬜ | T091 |
 | 批次管線（YAML 定義） | P1 | ⬜ | T093 |

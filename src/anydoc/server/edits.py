@@ -1223,6 +1223,155 @@ class _PptxUpdateChart(_PptxChartData, _PptxShape):
     pass
 
 
+_PPTX_MIN_SLIDE_EMU = 914_400  # 1 inch, PowerPoint's smallest slide edge
+_PPTX_MAX_SLIDE_EMU = 51_206_400  # 56 inches, PowerPoint's largest slide edge
+_PptxName = Annotated[
+    str, Field(min_length=1, max_length=255), AfterValidator(_pptx_check_xml_text)
+]
+_PptxFontName = Annotated[
+    str, Field(min_length=1, max_length=100), AfterValidator(_pptx_check_xml_text)
+]
+_PptxLayoutRef = Annotated[int, Field(ge=0)] | _PptxName
+_PptxMaster = Annotated[int, Field(ge=0, description="0-based slide master index.")]
+_PptxThemeColorName = Literal[
+    "dk1",
+    "lt1",
+    "dk2",
+    "lt2",
+    "accent1",
+    "accent2",
+    "accent3",
+    "accent4",
+    "accent5",
+    "accent6",
+    "hlink",
+    "folHlink",
+]
+
+
+class _PptxSetLayout(_Params):
+    slide: _PptxSlide
+    layout: _PptxLayoutRef = Field(description="Layout index (over all masters) or name.")
+    keep_positions: bool = Field(
+        default=False, description="Keep placeholder positions instead of the layout's."
+    )
+
+
+class _PptxRenameLayout(_Params):
+    layout: _PptxLayoutRef = Field(description="Layout index (over all masters) or name.")
+    name: _PptxName
+
+
+class _PptxBackground(_Params):
+    color: _PptxColorOrNone = Field(
+        description='`RRGGBB`; `"none"` removes a slide or layout background (inherit again).'
+    )
+    slide: _PptxSlide | None = None
+    layout: _PptxLayoutRef | None = Field(default=None, description="Layout index or name.")
+    master: _PptxMaster | None = Field(
+        default=None, description="Without slide/layout/master every master is changed."
+    )
+
+    @model_validator(mode="after")
+    def _one_target(self) -> _PptxBackground:
+        targets = [x is not None for x in (self.slide, self.layout, self.master)]
+        if sum(targets) > 1:
+            raise ValueError("give only one of slide, layout or master")
+        if self.color.lower() == "none" and self.slide is None and self.layout is None:
+            raise ValueError('"none" needs a slide or layout; a master always has a background')
+        return self
+
+
+class _PptxMasterTextStyle(_Params):
+    kind: Literal["title", "body", "other"]
+    level: int = Field(default=1, ge=1, le=9, description="Outline level 1-9.")
+    master: _PptxMaster = 0
+    size: float | None = Field(default=None, gt=0, le=4000, description="Points.")
+    bold: bool | None = None
+    italic: bool | None = None
+    color: _PptxColor | None = None
+    font: _PptxFontName | None = Field(
+        default=None, description="Latin typeface (also East Asian unless that is given)."
+    )
+    east_asian_font: _PptxFontName | None = None
+
+    @model_validator(mode="after")
+    def _something(self) -> _PptxMasterTextStyle:
+        fields = (self.size, self.bold, self.italic, self.color, self.font, self.east_asian_font)
+        if all(value is None for value in fields):
+            raise ValueError("give at least one of size, bold, italic, color, font")
+        return self
+
+
+class _PptxThemeColors(_Params):
+    colors: dict[_PptxThemeColorName, _PptxColor] = Field(
+        min_length=1, description="Scheme colour name (accent1, dk1…) to `RRGGBB`."
+    )
+    master: _PptxMaster | None = Field(default=None, description="Default: every master.")
+
+
+class _PptxThemeFonts(_Params):
+    major: _PptxFontName | None = Field(default=None, description="Heading font (Latin).")
+    minor: _PptxFontName | None = Field(default=None, description="Body font (Latin).")
+    major_east_asian: _PptxFontName | None = None
+    minor_east_asian: _PptxFontName | None = None
+    master: _PptxMaster | None = Field(default=None, description="Default: every master.")
+
+    @model_validator(mode="after")
+    def _something(self) -> _PptxThemeFonts:
+        fonts = (self.major, self.minor, self.major_east_asian, self.minor_east_asian)
+        if all(value is None for value in fonts):
+            raise ValueError("give at least one font")
+        return self
+
+
+class _PptxApplyTheme(_Params):
+    document: str = Field(
+        min_length=1, max_length=64, description="Id of another PPTX session to copy from."
+    )
+    colors: bool = True
+    fonts: bool = True
+    effects: bool = True
+    master: _PptxMaster | None = Field(default=None, description="Default: every master.")
+
+    @model_validator(mode="after")
+    def _something(self) -> _PptxApplyTheme:
+        if not (self.colors or self.fonts or self.effects):
+            raise ValueError("enable at least one of colors, fonts, effects")
+        return self
+
+
+class _PptxSlideSize(_Params):
+    size: Literal["16:9", "4:3", "16:10", "a4", "A4"] | None = Field(
+        default=None, description="A named size; or give width and height."
+    )
+    width: _PptxLength | None = None
+    height: _PptxLength | None = None
+    scale: bool = Field(default=True, description="Stretch every shape to the new size.")
+
+    @model_validator(mode="after")
+    def _size(self) -> _PptxSlideSize:
+        custom = (self.width is not None, self.height is not None)
+        if self.size is not None:
+            if any(custom):
+                raise ValueError("give size or width and height, not both")
+            return self
+        if not all(custom):
+            raise ValueError("give size, or both width and height")
+        for name in ("width", "height"):
+            emu = to_emu(getattr(self, name))
+            if not _PPTX_MIN_SLIDE_EMU <= emu <= _PPTX_MAX_SLIDE_EMU:
+                raise ValueError(f"{name} must be between 1 and 56 inches")
+        return self
+
+    def value(self) -> str | tuple[int | float | str, int | float | str]:
+        """Return the size argument for ``PptxDocument.set_slide_size``."""
+        if self.size is not None:
+            return self.size
+        assert self.width is not None and self.height is not None
+        return (self.width, self.height)
+
+
 # -- DXF parameters -------------------------------------------------------------------
 
 MAX_DXF_TEXT = 100_000
@@ -1897,6 +2046,35 @@ _PPTX_OPERATIONS: tuple[tuple[str, str, type[BaseModel]], ...] = (
         _PptxChartOptions,
     ),
     ("update_chart_data", "Replace a chart's categories and series.", _PptxUpdateChart),
+    (
+        "set_slide_layout",
+        "Switch a slide to another layout, re-binding its placeholders.",
+        _PptxSetLayout,
+    ),
+    ("rename_layout", "Rename a slide layout.", _PptxRenameLayout),
+    (
+        "remove_unused_layouts",
+        "Delete layouts no slide uses (each master keeps one).",
+        _NoParams,
+    ),
+    (
+        "set_background",
+        "Set a solid background on a slide, layout, master or the whole deck.",
+        _PptxBackground,
+    ),
+    (
+        "set_master_text_style",
+        "Change the master's default title/body/other text formatting.",
+        _PptxMasterTextStyle,
+    ),
+    ("set_theme_colors", "Change theme scheme colours (accent1, dk1…).", _PptxThemeColors),
+    ("set_theme_fonts", "Change the theme's heading and body fonts.", _PptxThemeFonts),
+    (
+        "apply_theme",
+        "Copy the colours, fonts and effects of another PPTX session's theme.",
+        _PptxApplyTheme,
+    ),
+    ("set_slide_size", "Change the slide size, optionally scaling every shape.", _PptxSlideSize),
 )
 
 
@@ -2003,9 +2181,41 @@ def _pptx_wrap(inner: _Apply) -> _Apply:
     return apply
 
 
+def _pptx_background(doc: Document, params: BaseModel, _: _Context) -> None:
+    assert isinstance(params, _PptxBackground)
+    color = None if params.color.lower() == "none" else params.color
+    doc.set_background(  # type: ignore[attr-defined]
+        color, slide=params.slide, layout=params.layout, master=params.master
+    )
+
+
+def _pptx_apply_theme(doc: Document, params: BaseModel, ctx: _Context) -> None:
+    assert isinstance(params, _PptxApplyTheme)
+    if ctx.resolve is None:
+        raise InvalidOperationError("apply_theme needs access to other document sessions")
+    path, fmt = ctx.resolve(params.document)
+    if fmt != "pptx":
+        raise InvalidOperationError(f"Document {params.document} is {fmt}, not pptx")
+    doc.apply_theme(  # type: ignore[attr-defined]
+        path,
+        colors=params.colors,
+        fonts=params.fonts,
+        effects=params.effects,
+        master=params.master,
+    )
+
+
+def _pptx_slide_size(doc: Document, params: BaseModel, _: _Context) -> None:
+    assert isinstance(params, _PptxSlideSize)
+    doc.set_slide_size(params.value(), scale=params.scale)  # type: ignore[attr-defined]
+
+
 _PPTX_CUSTOM: dict[str, _Apply] = {
     "add_chart": _pptx_wrap(_pptx_add_chart),
     "update_chart_data": _pptx_wrap(_pptx_update_chart),
+    "set_background": _pptx_wrap(_pptx_background),
+    "apply_theme": _pptx_wrap(_pptx_apply_theme),
+    "set_slide_size": _pptx_wrap(_pptx_slide_size),
 }
 
 

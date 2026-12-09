@@ -104,6 +104,15 @@ def test_pptx_is_editable_and_lists_operations() -> None:
         "add_chart",
         "set_chart_options",
         "update_chart_data",
+        "set_slide_layout",
+        "rename_layout",
+        "remove_unused_layouts",
+        "set_background",
+        "set_master_text_style",
+        "set_theme_colors",
+        "set_theme_fonts",
+        "apply_theme",
+        "set_slide_size",
     ]
     for spec in operation_specs("pptx"):
         assert spec.format == "pptx"
