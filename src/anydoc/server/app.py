@@ -49,6 +49,15 @@ from anydoc.server.conversions import (
     conversion_targets,
     convert_document,
 )
+from anydoc.server.drawings import (
+    MAX_ENTITY_PAGE,
+    MAX_ENTITY_TYPES,
+    DrawingItemNotFoundError,
+    drawing_blocks,
+    drawing_entities,
+    drawing_entity,
+    drawing_layers,
+)
 from anydoc.server.edits import (
     MAX_OPERATIONS,
     DocumentEditor,
@@ -92,6 +101,7 @@ _ERROR_STATUS: tuple[tuple[type[AnyDocError], int, str], ...] = (
     (StorageFullError, 507, "insufficient_storage"),
     (SessionLimitError, 429, "too_many_sessions"),
     (PartNotFoundError, 404, "part_not_found"),
+    (DrawingItemNotFoundError, 404, "item_not_found"),
     (UnknownTargetError, 400, "unknown_target"),
     (InvalidPartSelectionError, 400, "invalid_part_selection"),
     (InvalidOperationError, 400, "invalid_operation"),
@@ -260,6 +270,98 @@ class RenderList(BaseModel):
     count: int
     formats: list[str]
     urls: list[str] = Field(description="Render URL of every unit, in order.")
+
+
+class EntityItem(BaseModel):
+    """A drawing entity with its common properties and type-specific geometry."""
+
+    handle: str = Field(description="Entity handle, as used by the DXF edit operations.")
+    type: str = Field(description="DXF type, e.g. `LINE`.")
+    layer: str
+    layout: str = Field(description="Name of the layout or block that owns the entity.")
+    color: int = Field(description="ACI colour index (256 = BYLAYER, 0 = BYBLOCK).")
+    true_color: str | None = Field(default=None, description="`#RRGGBB` when set.")
+    linetype: str
+    geometry: dict[str, Any] = Field(
+        description=(
+            "Type-specific geometry: `start`/`end` (LINE), `center`/`radius` (CIRCLE, ARC "
+            "with angles), `points` [x, y, bulge]/`closed` (LWPOLYLINE), `text`/`insert`/"
+            "`height`/`rotation` (TEXT, MTEXT with `width`); empty for other types."
+        )
+    )
+
+
+class EntityList(BaseModel):
+    """A window of the entities of a layout or block, in drawing order."""
+
+    id: str
+    format: str
+    space: Literal["layout", "block"]
+    name: str = Field(description="The layout or block that was queried.")
+    total: int = Field(description="Number of entities matching the filters.")
+    offset: int
+    count: int
+    truncated: bool = Field(description="Whether more matching entities follow.")
+    entities: list[EntityItem]
+
+
+class LayerItem(BaseModel):
+    """A drawing layer with its state and the number of entities on it."""
+
+    name: str
+    color: int = Field(description="ACI colour index (1-255).")
+    true_color: str | None = None
+    linetype: str
+    on: bool
+    frozen: bool
+    locked: bool
+    entity_count: int = Field(description="Entities on the layer in all layouts and blocks.")
+
+
+class LayerList(BaseModel):
+    """The layers of a drawing."""
+
+    id: str
+    format: str
+    current: str = Field(description="The current layer (`$CLAYER`).")
+    count: int
+    layers: list[LayerItem]
+
+
+class AttdefItem(BaseModel):
+    """An attribute definition of a block."""
+
+    tag: str
+    default: str
+    prompt: str
+    insert: list[float]
+    height: float
+    rotation: float
+    invisible: bool
+    constant: bool
+    layer: str
+    handle: str
+
+
+class BlockItem(BaseModel):
+    """A user block definition."""
+
+    name: str
+    base_point: list[float]
+    entity_count: int
+    entity_counts: dict[str, int] = Field(description="Entities of the block by DXF type.")
+    attdefs: list[AttdefItem]
+    references: int = Field(description="Number of INSERT entities referring to the block.")
+    description: str = ""
+
+
+class BlockList(BaseModel):
+    """The user block definitions of a drawing."""
+
+    id: str
+    format: str
+    count: int
+    blocks: list[BlockItem]
 
 
 class ConversionTargetInfo(BaseModel):
@@ -887,6 +989,122 @@ def create_app(
             return Response(status_code=304, headers=headers)
         image = render_part(record.path, record.format, part, fmt=output, size=size)
         return Response(image.data, media_type=image.media_type, headers=headers)
+
+    @app.get(
+        "/docs/{doc_id}/entities",
+        response_model=EntityList,
+        tags=["drawing"],
+        responses=_errors(400, 404, 422, 501),
+    )
+    def entities(
+        record: _RecordDep,
+        layout: Annotated[
+            str | None,
+            Query(
+                min_length=1,
+                max_length=255,
+                description="Layout name as listed by `/parts` (default `Model`).",
+            ),
+        ] = None,
+        block: Annotated[
+            str | None,
+            Query(
+                min_length=1,
+                max_length=255,
+                description="Block definition name (instead of a layout).",
+            ),
+        ] = None,
+        layer: Annotated[
+            str | None,
+            Query(min_length=1, max_length=255, description="Only this layer (any case)."),
+        ] = None,
+        entity_type: Annotated[
+            list[str] | None,
+            Query(
+                alias="type",
+                max_length=MAX_ENTITY_TYPES,
+                description="DXF types, repeated or comma-separated (e.g. `LINE,CIRCLE`).",
+            ),
+        ] = None,
+        offset: Annotated[int, Query(ge=0, description="Matching entities to skip.")] = 0,
+        limit: Annotated[
+            int, Query(ge=1, le=MAX_ENTITY_PAGE, description="Largest number to return.")
+        ] = 100,
+    ) -> EntityList:
+        """List the entities of a DXF/DWG layout or block with handles and geometry.
+
+        Use the handles in the DXF edit operations. Results are paged with
+        `offset`/`limit`; `total` counts every entity matching the filters.
+        """
+        try:
+            page = drawing_entities(
+                record.path,
+                record.format,
+                layout=layout,
+                block=block,
+                layer=layer,
+                types=entity_type,
+                offset=offset,
+                limit=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return EntityList(
+            id=record.id,
+            format=record.format,
+            space="block" if page.space == "block" else "layout",
+            name=page.name,
+            total=page.total,
+            offset=page.offset,
+            count=len(page.entities),
+            truncated=page.truncated,
+            entities=[EntityItem(**item) for item in page.entities],
+        )
+
+    @app.get(
+        "/docs/{doc_id}/entities/{handle}",
+        response_model=EntityItem,
+        tags=["drawing"],
+        responses=_errors(400, 404, 501),
+    )
+    def entity(record: _RecordDep, handle: str) -> EntityItem:
+        """Return one DXF/DWG entity (in any layout or block) by handle."""
+        if not 1 <= len(handle) <= 16 or not all(c in "0123456789abcdefABCDEF" for c in handle):
+            raise HTTPException(400, f"Invalid entity handle: {handle!r}")
+        return EntityItem(**drawing_entity(record.path, record.format, handle))
+
+    @app.get(
+        "/docs/{doc_id}/layers",
+        response_model=LayerList,
+        tags=["drawing"],
+        responses=_errors(400, 404, 501),
+    )
+    def layers(record: _RecordDep) -> LayerList:
+        """List the layers of a DXF/DWG drawing with their state and entity counts."""
+        found = drawing_layers(record.path, record.format)
+        return LayerList(
+            id=record.id,
+            format=record.format,
+            current=found.current,
+            count=len(found.layers),
+            layers=[LayerItem(**item) for item in found.layers],
+        )
+
+    @app.get(
+        "/docs/{doc_id}/blocks",
+        response_model=BlockList,
+        tags=["drawing"],
+        responses=_errors(400, 404, 501),
+    )
+    def blocks(record: _RecordDep) -> BlockList:
+        """List the user block definitions of a DXF/DWG drawing."""
+        found = drawing_blocks(record.path, record.format)
+        return BlockList(
+            id=record.id,
+            format=record.format,
+            count=len(found.blocks),
+            blocks=[BlockItem(**item) for item in found.blocks],
+        )
 
     @app.get(
         "/docs/{doc_id}/conversions",
