@@ -1593,6 +1593,74 @@ class _DxfExplode(_DxfHandlesParams):
     recursive: bool = Field(default=False, description="Also explode nested references.")
 
 
+# -- DXF dimension parameters ------------------------------------------------------------
+
+_DxfDimText = Annotated[
+    str,
+    Field(
+        max_length=MAX_DXF_TEXT,
+        pattern=r"^[^\r\n]*$",
+        description="Displayed text; `<>` stands for the measurement, a single space hides it.",
+    ),
+]
+
+
+class _DxfDimTarget(_Params):
+    layout: _DxfName | None = Field(default=None, description='Layout name; default "Model".')
+    block: _DxfName | None = Field(default=None, description="Add to this block instead.")
+    layer: _DxfName | None = Field(default=None, description="Default: the current layer.")
+    color: _DxfLayerColor | None = Field(
+        default=None, description='ACI 0-256, a colour name, "bylayer", "byblock" or `#RRGGBB`.'
+    )
+    text: _DxfDimText | None = Field(default=None, description="Default: the measurement.")
+    style: _DxfName | None = Field(default=None, description="Dimension style; default current.")
+    text_height: _DxfPositive | None = None
+    arrow_size: _DxfPositive | None = None
+    decimals: int | None = Field(default=None, ge=0, le=8, strict=True)
+    decimal_separator: Literal[".", ","] | None = None
+
+
+class _DxfAddLinearDim(_DxfDimTarget):
+    p1: _DxfPoint
+    p2: _DxfPoint
+    base: _DxfPoint | None = Field(
+        default=None, description="A point on the dimension line (exclusive with distance)."
+    )
+    distance: _DxfCoord | None = Field(
+        default=None, description="Offset of the dimension line from p1 (positive = left)."
+    )
+    angle: _DxfAngle | Literal["horizontal", "vertical"] = Field(
+        default=0.0, description='Measuring direction in degrees, "horizontal" or "vertical".'
+    )
+
+
+class _DxfAddAlignedDim(_DxfDimTarget):
+    p1: _DxfPoint
+    p2: _DxfPoint
+    distance: _DxfCoord = Field(description="Offset of the dimension line (positive = left).")
+
+
+class _DxfAddRadialDim(_DxfDimTarget):
+    center: _DxfPoint | None = None
+    radius: _DxfPositive | None = None
+    entity: _DxfHandle | None = Field(
+        default=None, description="Take the circle from this CIRCLE/ARC (exclusive with center)."
+    )
+    angle: _DxfAngle = Field(default=0.0, description="Direction from the centre, degrees.")
+
+
+class _DxfSetDimText(_Params):
+    handle: _DxfHandle
+    text: _DxfDimText | None = Field(description="`null` restores the plain measurement.")
+
+
+class _DxfUpdateDims(_Params):
+    handles: _DxfHandles | None = Field(
+        default=None, description="Default: every unlocked dimension of the layout."
+    )
+    layout: _DxfName | None = Field(default=None, description='Layout name; default "Model".')
+
+
 # -- operation registry -----------------------------------------------------------------
 
 
@@ -2295,6 +2363,12 @@ def _dxf_explode(doc: Document, params: BaseModel, ctx: _Context) -> None:
     _dxf_call("explode")(doc, params, ctx)
 
 
+def _dxf_set_dimension_text(doc: Document, params: BaseModel, _: _Context) -> None:
+    """Set (or with ``null`` reset) a dimension text; ``None`` is meaningful here."""
+    assert isinstance(params, _DxfSetDimText)
+    doc.set_dimension_text(params.handle, params.text)  # type: ignore[attr-defined]
+
+
 _DXF_OPERATIONS: tuple[tuple[str, str, type[BaseModel], _Apply], ...] = (
     ("add_layer", "Create a layer.", _DxfAddLayer, _dxf_call("add_layer")),
     ("set_layer", "Change layer colour, linetype or state.", _DxfSetLayer, _dxf_call("set_layer")),
@@ -2383,6 +2457,48 @@ _DXF_OPERATIONS: tuple[tuple[str, str, type[BaseModel], _Apply], ...] = (
         _dxf_call("modify_insert"),
     ),
     ("explode", "Explode block references into their entities.", _DxfExplode, _dxf_explode),
+    (
+        "add_linear_dimension",
+        "Add a horizontal, vertical or rotated linear dimension.",
+        _DxfAddLinearDim,
+        _dxf_call("add_linear_dimension"),
+    ),
+    (
+        "add_aligned_dimension",
+        "Add a dimension parallel to the measured points.",
+        _DxfAddAlignedDim,
+        _dxf_call("add_aligned_dimension"),
+    ),
+    (
+        "add_radius_dimension",
+        "Add a radius dimension to a circle or arc.",
+        _DxfAddRadialDim,
+        _dxf_call("add_radius_dimension"),
+    ),
+    (
+        "add_diameter_dimension",
+        "Add a diameter dimension to a circle or arc.",
+        _DxfAddRadialDim,
+        _dxf_call("add_diameter_dimension"),
+    ),
+    (
+        "set_dimension_text",
+        "Override or reset the text of a dimension.",
+        _DxfSetDimText,
+        _dxf_set_dimension_text,
+    ),
+    (
+        "update_dimensions",
+        "Redraw dimensions from their definition points.",
+        _DxfUpdateDims,
+        _dxf_call("update_dimensions"),
+    ),
+    (
+        "delete_dimensions",
+        "Delete dimensions with their geometry blocks.",
+        _DxfHandlesParams,
+        _dxf_call("delete_dimensions"),
+    ),
 )
 
 _REGISTRY: dict[str, dict[str, OperationSpec]] = {

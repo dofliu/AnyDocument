@@ -286,7 +286,8 @@ class EntityItem(BaseModel):
         description=(
             "Type-specific geometry: `start`/`end` (LINE), `center`/`radius` (CIRCLE, ARC "
             "with angles), `points` [x, y, bulge]/`closed` (LWPOLYLINE), `text`/`insert`/"
-            "`height`/`rotation` (TEXT, MTEXT with `width`); empty for other types."
+            "`height`/`rotation` (TEXT, MTEXT with `width`), `kind`/`measurement`/`text`/"
+            "`override`/`style`/`points`/`angle` (DIMENSION); empty for other types."
         )
     )
 

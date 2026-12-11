@@ -92,6 +92,13 @@ def test_dxf_is_editable_and_lists_operations() -> None:
         "set_attributes",
         "modify_insert",
         "explode",
+        "add_linear_dimension",
+        "add_aligned_dimension",
+        "add_radius_dimension",
+        "add_diameter_dimension",
+        "set_dimension_text",
+        "update_dimensions",
+        "delete_dimensions",
     ]
     assert "dwg" not in editable_formats()
 

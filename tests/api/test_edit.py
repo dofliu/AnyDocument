@@ -577,7 +577,7 @@ def test_operations_dxf(client: TestClient) -> None:
     doc_id = _upload(client, "a.dxf", make_dxf())
     body = client.get(f"/docs/{doc_id}/operations").json()
     assert body["format"] == "dxf" and body["editable"] is True
-    assert body["count"] == 27
+    assert body["count"] == 34
     ops = {item["op"]: item for item in body["operations"]}
     assert {"add_layer", "add_line", "move_entities", "insert_block", "explode"} <= set(ops)
     assert set(ops["insert_block"]["params"]["required"]) == {"name", "insert"}

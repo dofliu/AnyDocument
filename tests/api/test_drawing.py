@@ -1,4 +1,4 @@
-"""API tests for the drawing query endpoints (T107a): /entities, /layers, /blocks."""
+"""API tests for the drawing query endpoints (T107a) and dimension edits (T107b)."""
 
 from __future__ import annotations
 
@@ -202,6 +202,55 @@ def test_query_edit_roundtrip(client: TestClient, dxf_id: str) -> None:
     assert undo.status_code == 200
     assert _get(client, f"{url}/{line['handle']}") == line
     assert _get(client, f"{url}/{circle['handle']}") == circle
+
+
+def test_dimension_edit_query_roundtrip(client: TestClient, dxf_id: str) -> None:
+    url = f"/docs/{dxf_id}/entities"
+    circle = _get(client, url, type="CIRCLE")["entities"][0]
+    _edit(
+        client,
+        dxf_id,
+        _op("add_linear_dimension", p1=[0, 0], p2=[100, 0], distance=10, layer="標註"),
+        _op("add_diameter_dimension", entity=circle["handle"], angle=45),
+    )
+    dims = _get(client, url, type="DIMENSION")
+    assert dims["total"] == 2
+    linear, diameter = dims["entities"]
+    assert linear["layer"] == "標註"
+    assert (linear["geometry"]["kind"], linear["geometry"]["measurement"]) == ("linear", 100.0)
+    assert diameter["geometry"]["kind"] == "diameter"
+    assert diameter["geometry"]["measurement"] == pytest.approx(50.0)
+
+    handle = linear["handle"]
+    _edit(
+        client,
+        dxf_id,
+        _op("set_dimension_text", handle=handle, text="<> mm"),
+        _op("move_entities", handles=[handle], dx=5),
+        _op("update_dimensions", handles=[handle]),
+    )
+    one = _get(client, f"{url}/{handle}")
+    assert one["geometry"]["override"] == "<> mm"
+    assert one["geometry"]["text"] == "100 mm"
+    assert one["geometry"]["points"]["p1"] == [5.0, 0.0, 0.0]
+
+    _edit(client, dxf_id, _op("delete_dimensions", handles=[handle, diameter["handle"]]))
+    assert _get(client, url, type="DIMENSION")["total"] == 0
+    assert client.get(f"{url}/{handle}").status_code == 404
+
+    bad = client.post(
+        f"/docs/{dxf_id}/edit",
+        json={"operations": [_op("set_dimension_text", handle=circle["handle"], text="x")]},
+    )
+    assert bad.status_code == 400
+    assert _code(bad) == "invalid_operation"
+
+    assert client.post(f"/docs/{dxf_id}/undo").status_code == 200
+    assert _get(client, f"{url}/{handle}") == one
+    assert client.post(f"/docs/{dxf_id}/undo").status_code == 200
+    restored = _get(client, f"{url}/{handle}")
+    assert restored["geometry"]["override"] is None
+    assert restored["geometry"]["points"]["p1"] == [0.0, 0.0, 0.0]
 
 
 def test_openapi_lists_drawing_endpoints(client: TestClient) -> None:

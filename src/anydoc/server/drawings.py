@@ -51,6 +51,7 @@ MAX_ENTITY_TYPES = 32
 
 _TYPE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 _COMMON_KEYS = ("handle", "type", "layer", "layout", "color", "true_color", "linetype")
+_DIMENSION_KEYS = ("kind", "measurement", "text", "override", "style", "points", "angle")
 
 
 class DrawingItemNotFoundError(AnyDocError):
@@ -146,9 +147,14 @@ class _Drawing:
         self._doc.close()
 
 
-def _entity_dict(data: dict[str, Any]) -> dict[str, Any]:
+def _entity_dict(drawing: DxfDocument, handle: str) -> dict[str, Any]:
+    data = drawing.entity(handle).to_dict()
     out = {key: data[key] for key in _COMMON_KEYS}
-    out["geometry"] = {key: value for key, value in data.items() if key not in _COMMON_KEYS}
+    geometry = {key: value for key, value in data.items() if key not in _COMMON_KEYS}
+    if out["type"] == "DIMENSION":
+        info = drawing.dimension(handle).to_dict()
+        geometry.update({key: info[key] for key in _DIMENSION_KEYS})
+    out["geometry"] = geometry
     return out
 
 
@@ -177,7 +183,10 @@ def drawing_entities(
 
     Every entity has ``handle``, ``type``, ``layer``, ``layout`` (owning layout or block),
     ``color`` (ACI, 256 = BYLAYER), ``true_color``, ``linetype`` and ``geometry``
-    (type-specific, e.g. ``start``/``end`` for a LINE; empty for other types).
+    (type-specific, e.g. ``start``/``end`` for a LINE; empty for other types). A
+    DIMENSION's geometry holds its ``kind``, ``measurement`` (drawing units, or degrees
+    for angular dimensions), displayed ``text``, text ``override``, dimension ``style``,
+    definition ``points`` and the ``angle`` of a linear dimension.
 
     Raises:
         DrawingItemNotFoundError: if the layout or block does not exist.
@@ -203,7 +212,7 @@ def drawing_entities(
         except KeyError:
             raise DrawingItemNotFoundError(space, name) from None
         window = handles[offset : offset + size]
-        entities = [_entity_dict(drawing.entity(handle).to_dict()) for handle in window]
+        entities = [_entity_dict(drawing, handle) for handle in window]
     return EntityPage(space, name, len(handles), offset, size, entities)
 
 
@@ -217,7 +226,7 @@ def drawing_entity(path: Path, format_id: str, handle: str) -> dict[str, Any]:
     """
     with _Drawing(path, format_id) as drawing:
         try:
-            return _entity_dict(drawing.entity(handle).to_dict())
+            return _entity_dict(drawing, handle)
         except KeyError:
             raise DrawingItemNotFoundError("entity", handle) from None
 

@@ -303,3 +303,43 @@ def test_dwg_without_converter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(ExternalToolMissingError):
         drawing_layers(dwg, "dwg")
     assert closed == [True]
+
+
+# -- dimensions (T107b) ------------------------------------------------------------------
+
+
+def test_dimension_entities_carry_measurements(tmp_path: Path) -> None:
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    msp.add_line((0, 0), (40, 0))
+    msp.add_linear_dim(base=(0, 5), p1=(0, 0), p2=(40, 0)).render()
+    msp.add_radius_dim(center=(0, 0), radius=7.5, angle=30, text="R=<>").render()
+    block = doc.blocks.new("DIMS")
+    block.add_aligned_dim(p1=(0, 0), p2=(3, 4), distance=1).render()
+    path = tmp_path / "dims.dxf"
+    doc.saveas(path)
+
+    page = drawing_entities(path, "dxf", types=["DIMENSION"])
+    assert page.total == 2
+    linear, radius = page.entities
+    geometry = linear["geometry"]
+    assert (geometry["kind"], geometry["measurement"], geometry["text"]) == ("linear", 40.0, "40")
+    assert geometry["override"] is None and geometry["angle"] == 0.0
+    assert geometry["points"] == {
+        "p1": [0.0, 0.0, 0.0],
+        "p2": [40.0, 0.0, 0.0],
+        "base": [0.0, 5.0, 0.0],
+    }
+    assert geometry["style"] == "Standard"
+    assert radius["geometry"]["kind"] == "radius"
+    assert radius["geometry"]["measurement"] == pytest.approx(7.5)
+    assert radius["geometry"]["override"] == "R=<>"
+    assert radius["geometry"]["angle"] is None
+    assert drawing_entity(path, "dxf", radius["handle"]) == radius
+
+    nested = drawing_entities(path, "dxf", block="DIMS", types=["DIMENSION"]).entities[0]
+    assert nested["layout"] == "DIMS"
+    assert nested["geometry"]["measurement"] == pytest.approx(5.0)
+    # other entity types keep their plain geometry
+    line = drawing_entities(path, "dxf", types=["LINE"]).entities[0]
+    assert set(line["geometry"]) == {"start", "end"}
