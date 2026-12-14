@@ -50,11 +50,33 @@ _POSITIONS = {
 }
 
 
+def _has_cff_outlines(path: Path) -> bool:
+    """Return whether a font file holds PostScript (CFF) outlines.
+
+    reportlab can only embed TrueType outlines; OpenType/CFF fonts such as the
+    ``fonts-noto-cjk`` collection fail to load. Only the sfnt header is read: a
+    font (or the first font of a ``ttcf`` collection) tagged ``OTTO`` is CFF.
+    """
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(16)
+            if head[:4] == b"ttcf" and len(head) >= 16:
+                fh.seek(int.from_bytes(head[12:16], "big"))
+                head = fh.read(4)
+    except OSError:
+        return False
+    return head[:4] == b"OTTO"
+
+
 def find_cjk_font() -> Path | None:
-    """Return the path of an installed CJK-capable TrueType font, or ``None``."""
+    """Return the path of an installed CJK-capable TrueType font, or ``None``.
+
+    Fonts with CFF outlines are skipped because reportlab cannot embed them.
+    """
     for cand in _FONT_CANDIDATES:
-        if Path(cand).is_file():
-            return Path(cand)
+        path = Path(cand)
+        if path.is_file() and not _has_cff_outlines(path):
+            return path
     return None
 
 

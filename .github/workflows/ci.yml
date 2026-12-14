@@ -10,6 +10,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Same external tools as the routine's environment, so LibreOffice-based
+      # conversions are tested in CI too instead of being skipped.
+      - name: Install LibreOffice and CJK fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-draw \
+            fonts-noto-cjk fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea
+          soffice --version
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

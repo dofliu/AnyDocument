@@ -125,6 +125,42 @@ def test_find_cjk_font_scans_candidates(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert st.find_cjk_font() is None
 
 
+def _sfnt(tmp_path: Path, name: str, tag: bytes, *, collection: bool = False) -> Path:
+    """Write a stub font whose (first) sfnt header carries ``tag``."""
+    body = tag + b"\x00" * 12
+    if collection:  # ttcf header: tag, version, numFonts=1, offset of font 0 = 16
+        body = (
+            b"ttcf" + b"\x00\x01\x00\x00" + (1).to_bytes(4, "big") + (16).to_bytes(4, "big") + body
+        )
+    path = tmp_path / name
+    path.write_bytes(body)
+    return path
+
+
+def test_find_cjk_font_skips_cff_outlines(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    cff = _sfnt(tmp_path, "cff.otf", b"OTTO")
+    cff_ttc = _sfnt(tmp_path, "cff.ttc", b"OTTO", collection=True)
+    tt_ttc = _sfnt(tmp_path, "tt.ttc", b"\x00\x01\x00\x00", collection=True)
+    tt = _sfnt(tmp_path, "tt.ttf", b"true")
+    assert st._has_cff_outlines(cff) and st._has_cff_outlines(cff_ttc)
+    assert not st._has_cff_outlines(tt_ttc) and not st._has_cff_outlines(tt)
+    assert not st._has_cff_outlines(tmp_path / "missing.ttf")
+    monkeypatch.setattr(st, "_FONT_CANDIDATES", (str(cff_ttc), str(cff), str(tt_ttc)))
+    assert st.find_cjk_font() == tt_ttc
+    monkeypatch.setattr(st, "_FONT_CANDIDATES", (str(cff_ttc),))
+    assert st.find_cjk_font() is None
+
+
+def test_chinese_watermark_with_only_cff_font_installed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # e.g. a host with only fonts-noto-cjk: fall back to the CID font, do not fail
+    cff_ttc = _sfnt(tmp_path, "NotoSansCJK-Regular.ttc", b"OTTO", collection=True)
+    monkeypatch.setattr(st, "_FONT_CANDIDATES", (str(cff_ttc),))
+    out = st.add_text_watermark(_pdf(1), "測試")
+    assert len(PdfReader(io.BytesIO(out)).pages) == 1
+
+
 def test_image_watermark_positions_and_pixels() -> None:
     out = st.add_image_watermark(_pdf(1), _png(), scale=0.5, opacity=1.0)
     img = _render(out)
