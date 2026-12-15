@@ -148,8 +148,8 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   （上傳、`.versions/` 快照、`.cache/`、上傳中檔案）計算用量，上傳串流寫入時超過剩餘配額即中止並清除，回 507 `insufficient_storage`；
   轉換另開工作階段同樣受限，編輯前以 `ensure_capacity(檔案大小)` 確認快照放得下。`max_sessions`（`ANYDOC_MAX_SESSIONS`，預設 1000，
   上傳中者計入）超過回 429 `too_many_sessions`，`Retry-After` 為最早工作階段到期秒數。`anydoc.server.limits.RateLimiter`
-  以連線端 IP 為鍵的 token bucket（`ANYDOC_RATE_LIMIT` 每分鐘次數，預設 600；`ANYDOC_RATE_BURST` 預設 120；不信任
-  `X-Forwarded-For`），由 ASGI `RateLimitMiddleware` 套用，超過回 429 `rate_limited` 與 `Retry-After`、`X-RateLimit-Limit`；
+  以用戶端 IP（`scope["client"]`）為鍵的 token bucket（`ANYDOC_RATE_LIMIT` 每分鐘次數，預設 600；`ANYDOC_RATE_BURST` 預設 120；
+  代理標頭僅在 T108 設定受信任代理時採用），由 ASGI `RateLimitMiddleware` 套用，超過回 429 `rate_limited` 與 `Retry-After`、`X-RateLimit-Limit`；
   `/health` 不受限並回報 `storage_bytes`、`max_storage_bytes`、`max_documents`、`rate_limit_per_minute`、`rate_limit_burst`。三者設 0 皆停用。
 - API 驗證（T104c）：`anydoc.server.auth`。`ANYDOC_API_KEYS`（逗號/空白分隔，每把 ≥ 16 字元、僅限 token 字元）設定後，
   每個請求須帶 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`，否則回 401 `unauthorized`（`WWW-Authenticate: Bearer`）。
@@ -157,6 +157,12 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   `ANYDOC_PUBLIC_HEALTH`、`ANYDOC_PUBLIC_DOCS`（預設皆 true）決定 `/health` 與 `/openapi.json`、`/api/docs`、`/api/redoc` 是否免金鑰。
   中介層順序：速率限制 → 驗證 → 路由（猜金鑰會耗用速率限制）。啟用時 OpenAPI 宣告 `bearerAuth`/`apiKeyHeader` 安全機制。
   未設定金鑰即開發模式：`anydoc serve` 只允許綁定 loopback（127.0.0.0/8、::1、localhost），其他介面須加 `--allow-unauthenticated`。
+- 反向代理（T108）：`anydoc.server.proxy`。`ANYDOC_TRUSTED_PROXIES`（逗號/空白分隔的 IP/CIDR，正規化去重；未設定 = 不信任任何代理）。
+  `ProxyHeadersMiddleware` 為最外層中介層（代理 → 速率限制 → 驗證 → 路由）：只有連線對端屬於受信任網段時才讀 `Forwarded`
+  （RFC 7239 `for=`，優先）或 `X-Forwarded-For`；鏈由右往左略過受信任位址，第一個非受信任位址即用戶端（左側偽造前綴無效），
+  遇到 `unknown`/混淆值/無法解析的節點則停在最後一個受信任節點。`scope["client"]` 原地改寫為 `(client_ip, 0)`
+  （Uvicorn 存取日誌與速率限制皆使用它），原始對端保存在 `scope["anydoc.peer"]`。`anydoc serve` 以 `proxy_headers=False`
+  啟動 Uvicorn，避免其預設信任 127.0.0.1 的處理與本設定重疊。
 - API 路由：文件集合為 `/docs`（`POST /docs` 上傳、`/docs/{id}`、`/docs/{id}/download`），因此互動式 API 文件改掛在
   `/api/docs`（Swagger）與 `/api/redoc`，OpenAPI 於 `/openapi.json`；錯誤一律回傳 `{"error": {"code", "message"}}`。
   伺服器相依套件（FastAPI、Uvicorn、python-multipart）為選用 extra `server`。

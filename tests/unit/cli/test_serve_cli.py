@@ -31,6 +31,7 @@ def served(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         "ANYDOC_API_KEYS",
         "ANYDOC_PUBLIC_HEALTH",
         "ANYDOC_PUBLIC_DOCS",
+        "ANYDOC_TRUSTED_PROXIES",
     ):
         monkeypatch.delenv(name, raising=False)
     return calls
@@ -174,4 +175,28 @@ def test_serve_rejects_short_key(
     assert result.exit_code == 1
     assert "ANYDOC_API_KEYS" in result.output
     assert "16" in result.output
+    assert served == []
+
+
+def test_serve_disables_uvicorn_proxy_headers(
+    served: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T108: only ANYDOC_TRUSTED_PROXIES decides which proxy headers are trusted."""
+    monkeypatch.setenv("ANYDOC_TRUSTED_PROXIES", "172.16.0.0/12")
+    result = runner.invoke(app, ["serve"])
+    assert result.exit_code == 0, result.output
+    (call,) = served
+    assert call["proxy_headers"] is False
+    assert call["app"].state.settings.trusted_proxies == ("172.16.0.0/12",)
+    assert call["app"].state.trusted_proxies is not None
+    call["app"].state.store.close()
+
+
+def test_serve_invalid_trusted_proxies(
+    served: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANYDOC_TRUSTED_PROXIES", "proxy.local")
+    result = runner.invoke(app, ["serve"])
+    assert result.exit_code != 0
+    assert "ANYDOC_TRUSTED_PROXIES" in result.output
     assert served == []

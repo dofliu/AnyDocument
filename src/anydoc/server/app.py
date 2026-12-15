@@ -70,6 +70,7 @@ from anydoc.server.edits import (
     operation_specs,
 )
 from anydoc.server.limits import RateLimiter, RateLimitMiddleware
+from anydoc.server.proxy import ProxyHeadersMiddleware
 from anydoc.server.settings import ServerSettings
 from anydoc.server.store import (
     DocumentRecord,
@@ -636,10 +637,13 @@ def create_app(
     The store is available as ``app.state.store``, the settings as
     ``app.state.settings``, the rate limiter (``None`` when disabled) as
     ``app.state.rate_limiter`` and the API key checker (``None`` when
-    authentication is off) as ``app.state.authenticator``.
+    authentication is off) as ``app.state.authenticator`` and the trusted proxy
+    checker (``None`` when ``settings.trusted_proxies`` is empty) as
+    ``app.state.trusted_proxies``.
 
-    Requests are rate limited before they are authenticated, so guessing keys
-    counts against the client's rate limit.
+    Connections from trusted proxies are identified by their forwarded client
+    address (``Forwarded``/``X-Forwarded-For``). Requests are rate limited before
+    they are authenticated, so guessing keys counts against the client's rate limit.
     """
     cfg = settings or ServerSettings.from_env()
     owns_store = store is None
@@ -659,6 +663,7 @@ def create_app(
     if limiter is None and cfg.rate_limit > 0:
         limiter = RateLimiter(cfg.rate_limit / 60.0, cfg.rate_burst)
     auth = authenticator if authenticator is not None else cfg.authenticator()
+    proxies = cfg.proxies()
     public_paths: tuple[str, ...] = ()
     if cfg.public_health:
         public_paths += _HEALTH_PATHS
@@ -699,11 +704,16 @@ def create_app(
     app.state.store = sessions
     app.state.rate_limiter = limiter
     app.state.authenticator = auth
+    app.state.trusted_proxies = proxies
     # Middleware added last runs first: rate limiting wraps authentication.
     if auth is not None:
         app.add_middleware(ApiKeyMiddleware, authenticator=auth, public=public_paths)
     if limiter is not None:
         app.add_middleware(RateLimitMiddleware, limiter=limiter, exempt=_UNLIMITED_PATHS)
+    # Outermost: every later middleware (and the server's access log) sees the
+    # forwarded client address of connections from trusted proxies.
+    if proxies is not None:
+        app.add_middleware(ProxyHeadersMiddleware, proxies=proxies)
 
     @app.exception_handler(AnyDocError)
     async def _anydoc_error(_: Request, exc: AnyDocError) -> JSONResponse:

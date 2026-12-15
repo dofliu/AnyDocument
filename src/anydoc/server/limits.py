@@ -113,8 +113,10 @@ class RateLimiter:
 class RateLimitMiddleware:
     """ASGI middleware refusing HTTP requests beyond a client's rate limit.
 
-    Clients are identified by the peer IP address of the connection (proxy headers
-    are not trusted). Paths in ``exempt`` (e.g. ``/health``) are never limited.
+    Clients are identified by ``scope["client"]``: the peer IP address of the
+    connection, or the forwarded client address when
+    :class:`~anydoc.server.proxy.ProxyHeadersMiddleware` wraps this middleware.
+    Paths in ``exempt`` (e.g. ``/health``) are never limited.
     Refused requests get ``429`` with the standard error envelope
     (code ``rate_limited``) and a ``Retry-After`` header in whole seconds.
     """

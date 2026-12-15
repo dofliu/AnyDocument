@@ -10,6 +10,7 @@ from pathlib import Path
 
 from anydoc.core.security import MacroPolicy, UploadPolicy, ZipLimits
 from anydoc.server.auth import ApiKeyAuthenticator, parse_api_keys
+from anydoc.server.proxy import TrustedProxies, parse_trusted_proxies
 
 DEFAULT_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 DEFAULT_SESSION_TTL = 3600.0
@@ -41,6 +42,7 @@ ENV_RATE_BURST = "ANYDOC_RATE_BURST"
 ENV_API_KEYS = "ANYDOC_API_KEYS"
 ENV_PUBLIC_HEALTH = "ANYDOC_PUBLIC_HEALTH"
 ENV_PUBLIC_DOCS = "ANYDOC_PUBLIC_DOCS"
+ENV_TRUSTED_PROXIES = "ANYDOC_TRUSTED_PROXIES"
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -81,6 +83,10 @@ class ServerSettings:
         public_docs: Serve the OpenAPI schema and the interactive documentation
             (``/openapi.json``, ``/api/docs``, ``/api/redoc``) without a key
             (default ``True``).
+        trusted_proxies: Reverse proxies (IP addresses or CIDR networks) whose
+            ``Forwarded``/``X-Forwarded-For`` headers name the real client, used for
+            rate limiting and logs. Empty (default) trusts no proxy: the peer
+            address of the connection identifies the client.
     """
 
     storage_dir: Path | None = None
@@ -100,6 +106,7 @@ class ServerSettings:
     api_keys: tuple[str, ...] = ()
     public_health: bool = True
     public_docs: bool = True
+    trusted_proxies: tuple[str, ...] = ()
 
     def __repr__(self) -> str:
         # API keys are secrets: never show them in logs or tracebacks.
@@ -129,6 +136,8 @@ class ServerSettings:
         self.upload_policy()  # validates the ZIP limits and the macro policy
         if self.api_keys:
             ApiKeyAuthenticator(self.api_keys)  # validates the keys
+        # Normalized (and validated) so equal settings compare equal.
+        object.__setattr__(self, "trusted_proxies", parse_trusted_proxies(self.trusted_proxies))
 
     @property
     def auth_enabled(self) -> bool:
@@ -138,6 +147,10 @@ class ServerSettings:
     def authenticator(self) -> ApiKeyAuthenticator | None:
         """Return the API key checker, or ``None`` when authentication is off."""
         return ApiKeyAuthenticator(self.api_keys) if self.api_keys else None
+
+    def proxies(self) -> TrustedProxies | None:
+        """Return the trusted proxy checker, or ``None`` when no proxy is trusted."""
+        return TrustedProxies(self.trusted_proxies) if self.trusted_proxies else None
 
     def upload_policy(self) -> UploadPolicy:
         """Return the upload security policy described by these settings."""
@@ -165,7 +178,8 @@ class ServerSettings:
         ``ANYDOC_RATE_LIMIT`` (requests per minute per client, ``0`` = off) and
         ``ANYDOC_RATE_BURST`` (requests at once), ``ANYDOC_API_KEYS`` (comma
         separated keys; unset = no authentication), ``ANYDOC_PUBLIC_HEALTH`` and
-        ``ANYDOC_PUBLIC_DOCS`` (``true``/``false``).
+        ``ANYDOC_PUBLIC_DOCS`` (``true``/``false``), ``ANYDOC_TRUSTED_PROXIES``
+        (comma separated IP addresses/CIDR networks; unset = no proxy trusted).
         Unset or blank variables keep the defaults.
 
         Raises:
@@ -207,6 +221,10 @@ class ServerSettings:
             api_keys = parse_api_keys(env.get(ENV_API_KEYS, ""))
         except ValueError as exc:
             raise ValueError(f"{ENV_API_KEYS}: {exc}") from None
+        try:
+            proxies = parse_trusted_proxies(env.get(ENV_TRUSTED_PROXIES, ""))
+        except ValueError as exc:
+            raise ValueError(f"{ENV_TRUSTED_PROXIES}: {exc}") from None
         storage_mb = number(ENV_MAX_STORAGE_MB)
         max_sessions = number(ENV_MAX_SESSIONS)
         rate = number(ENV_RATE_LIMIT)
@@ -235,4 +253,5 @@ class ServerSettings:
             api_keys=api_keys,
             public_health=flag(ENV_PUBLIC_HEALTH, True),
             public_docs=flag(ENV_PUBLIC_DOCS, True),
+            trusted_proxies=proxies,
         )

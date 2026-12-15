@@ -2406,4 +2406,6 @@ def serve(
             f"Warning: serving on {host} WITHOUT authentication (ANYDOC_API_KEYS is unset)",
             err=True,
         )
-    uvicorn.run(create_app(settings), host=host, port=port)
+    # Proxy headers are handled by the application (ANYDOC_TRUSTED_PROXIES); Uvicorn's
+    # own handling (trusting 127.0.0.1 by default) is turned off so only one applies.
+    uvicorn.run(create_app(settings), host=host, port=port, proxy_headers=False)
