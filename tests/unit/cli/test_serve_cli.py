@@ -32,6 +32,8 @@ def served(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         "ANYDOC_PUBLIC_HEALTH",
         "ANYDOC_PUBLIC_DOCS",
         "ANYDOC_TRUSTED_PROXIES",
+        "ANYDOC_CORS_ORIGINS",
+        "ANYDOC_CORS_MAX_AGE",
     ):
         monkeypatch.delenv(name, raising=False)
     return calls
@@ -199,4 +201,56 @@ def test_serve_invalid_trusted_proxies(
     result = runner.invoke(app, ["serve"])
     assert result.exit_code != 0
     assert "ANYDOC_TRUSTED_PROXIES" in result.output
+    assert served == []
+
+
+# --- T109: CORS origins ------------------------------------------------------------
+
+
+def test_serve_cors_origin_option(served: list[dict[str, Any]]) -> None:
+    result = runner.invoke(
+        app,
+        [
+            "serve",
+            "--cors-origin",
+            "http://localhost:5173/",
+            "--cors-origin",
+            "HTTPS://App.Example",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    settings = served[0]["app"].state.settings
+    assert settings.cors_origins == ("http://localhost:5173", "https://app.example")
+    served[0]["app"].state.store.close()
+
+
+def test_serve_cors_option_overrides_environment(
+    served: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANYDOC_CORS_ORIGINS", "https://env.example")
+    result = runner.invoke(app, ["serve"])
+    assert result.exit_code == 0, result.output
+    assert served[0]["app"].state.settings.cors_origins == ("https://env.example",)
+    served[0]["app"].state.store.close()
+    result = runner.invoke(app, ["serve", "--cors-origin", "*"])
+    assert result.exit_code == 0, result.output
+    assert served[1]["app"].state.settings.cors_origins == ("*",)
+    served[1]["app"].state.store.close()
+
+
+@pytest.mark.parametrize("origin", ["ftp://files.example", "https://a.example/path", "null"])
+def test_serve_invalid_cors_origin(served: list[dict[str, Any]], origin: str) -> None:
+    result = runner.invoke(app, ["serve", "--cors-origin", origin])
+    assert result.exit_code == 1
+    assert "origin" in result.output
+    assert served == []
+
+
+def test_serve_invalid_cors_environment(
+    served: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANYDOC_CORS_ORIGINS", "localhost:5173")
+    result = runner.invoke(app, ["serve"])
+    assert result.exit_code == 1
+    assert "ANYDOC_CORS_ORIGINS" in result.output
     assert served == []

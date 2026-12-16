@@ -2360,6 +2360,14 @@ def serve(
     session_ttl: Annotated[
         float | None, typer.Option("--session-ttl", help="Seconds a document lives when idle.")
     ] = None,
+    cors_origin: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--cors-origin",
+            help="Origin allowed to call the API from a browser (repeatable; "
+            "overrides ANYDOC_CORS_ORIGINS; '*' allows any origin).",
+        ),
+    ] = None,
     allow_unauthenticated: Annotated[
         bool,
         typer.Option(
@@ -2392,6 +2400,8 @@ def serve(
             )
         if session_ttl is not None:
             settings = dataclasses.replace(settings, session_ttl=session_ttl)
+        if cors_origin:
+            settings = dataclasses.replace(settings, cors_origins=tuple(cors_origin))
     except ValueError as exc:
         raise _fail(str(exc)) from None
     from anydoc.server.auth import is_loopback_host

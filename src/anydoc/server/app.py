@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.cors import CORSMiddleware
 
 from anydoc import __version__
 from anydoc.core.convert import ConversionPathError
@@ -49,6 +50,7 @@ from anydoc.server.conversions import (
     conversion_targets,
     convert_document,
 )
+from anydoc.server.cors import cors_middleware_options
 from anydoc.server.drawings import (
     MAX_ENTITY_PAGE,
     MAX_ENTITY_TYPES,
@@ -641,6 +643,9 @@ def create_app(
     checker (``None`` when ``settings.trusted_proxies`` is empty) as
     ``app.state.trusted_proxies``.
 
+    With ``settings.cors_origins`` browser pages of those origins may call the API;
+    CORS preflight requests are answered before authentication and rate limiting.
+
     Connections from trusted proxies are identified by their forwarded client
     address (``Forwarded``/``X-Forwarded-For``). Requests are rate limited before
     they are authenticated, so guessing keys counts against the client's rate limit.
@@ -710,6 +715,12 @@ def create_app(
         app.add_middleware(ApiKeyMiddleware, authenticator=auth, public=public_paths)
     if limiter is not None:
         app.add_middleware(RateLimitMiddleware, limiter=limiter, exempt=_UNLIMITED_PATHS)
+    # CORS wraps rate limiting and authentication: preflights are answered without a
+    # key, and 401/429 errors carry CORS headers so browser clients can read them.
+    if cfg.cors_origins:
+        app.add_middleware(
+            CORSMiddleware, **cors_middleware_options(cfg.cors_origins, cfg.cors_max_age)
+        )
     # Outermost: every later middleware (and the server's access log) sees the
     # forwarded client address of connections from trusted proxies.
     if proxies is not None:

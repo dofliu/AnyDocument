@@ -163,6 +163,13 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   遇到 `unknown`/混淆值/無法解析的節點則停在最後一個受信任節點。`scope["client"]` 原地改寫為 `(client_ip, 0)`
   （Uvicorn 存取日誌與速率限制皆使用它），原始對端保存在 `scope["anydoc.peer"]`。`anydoc serve` 以 `proxy_headers=False`
   啟動 Uvicorn，避免其預設信任 127.0.0.1 的處理與本設定重疊。
+- CORS（T109）：`anydoc.server.cors`（Starlette `CORSMiddleware`）。`ANYDOC_CORS_ORIGINS`（逗號/空白分隔，正規化為
+  `scheme://host[:port]`：小寫、去除預設埠與結尾 `/`、去重；僅 http/https，拒絕路徑/查詢/片段/帳密/`null`/萬用子網域；
+  `*` 允許所有來源且不可與其他來源混用；未設定 = 不開放跨來源）、`ANYDOC_CORS_MAX_AGE`（預檢快取秒數，預設 600、上限 86400），
+  `anydoc serve --cors-origin`（可重複）覆寫環境變數。中介層順序：代理 → CORS → 速率限制 → 驗證 → 路由：預檢
+  （`OPTIONS`＋`Origin`＋`Access-Control-Request-Method`）由 CORS 層直接回應、不需金鑰也不耗速率限制額度，401/429 錯誤帶 CORS 標頭。
+  允許方法 GET/HEAD/POST/DELETE、標頭 `Authorization`/`X-API-Key`/`Content-Type`/`If-None-Match`；不使用 cookie，credentials 關閉；
+  公開回應標頭 `Content-Disposition`、`ETag`、`Location`、`Retry-After`、`WWW-Authenticate`、`X-RateLimit-*`、`X-Text-*`、`X-Conversion-*`、`X-Converted-Format`。
 - API 路由：文件集合為 `/docs`（`POST /docs` 上傳、`/docs/{id}`、`/docs/{id}/download`），因此互動式 API 文件改掛在
   `/api/docs`（Swagger）與 `/api/redoc`，OpenAPI 於 `/openapi.json`；錯誤一律回傳 `{"error": {"code", "message"}}`。
   伺服器相依套件（FastAPI、Uvicorn、python-multipart）為選用 extra `server`。

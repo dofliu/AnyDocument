@@ -10,6 +10,7 @@ from pathlib import Path
 
 from anydoc.core.security import MacroPolicy, UploadPolicy, ZipLimits
 from anydoc.server.auth import ApiKeyAuthenticator, parse_api_keys
+from anydoc.server.cors import parse_cors_origins
 from anydoc.server.proxy import TrustedProxies, parse_trusted_proxies
 
 DEFAULT_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
@@ -24,6 +25,8 @@ DEFAULT_MAX_STORAGE_BYTES = 10 * 1024 * 1024 * 1024
 DEFAULT_MAX_SESSIONS = 1000
 DEFAULT_RATE_LIMIT = 600.0
 DEFAULT_RATE_BURST = 120
+DEFAULT_CORS_MAX_AGE = 600
+MAX_CORS_MAX_AGE = 86400
 
 ENV_STORAGE_DIR = "ANYDOC_STORAGE_DIR"
 ENV_MAX_UPLOAD_MB = "ANYDOC_MAX_UPLOAD_MB"
@@ -43,6 +46,8 @@ ENV_API_KEYS = "ANYDOC_API_KEYS"
 ENV_PUBLIC_HEALTH = "ANYDOC_PUBLIC_HEALTH"
 ENV_PUBLIC_DOCS = "ANYDOC_PUBLIC_DOCS"
 ENV_TRUSTED_PROXIES = "ANYDOC_TRUSTED_PROXIES"
+ENV_CORS_ORIGINS = "ANYDOC_CORS_ORIGINS"
+ENV_CORS_MAX_AGE = "ANYDOC_CORS_MAX_AGE"
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -87,6 +92,12 @@ class ServerSettings:
             ``Forwarded``/``X-Forwarded-For`` headers name the real client, used for
             rate limiting and logs. Empty (default) trusts no proxy: the peer
             address of the connection identifies the client.
+        cors_origins: Origins (``scheme://host[:port]``) whose web pages may call the
+            API from a browser; ``("*",)`` allows every origin. Empty (default)
+            grants no cross-origin access. Preflight requests are answered without
+            an API key; ``Authorization`` and ``X-API-Key`` are allowed headers.
+        cors_max_age: Seconds browsers may cache a preflight answer (default 600,
+            at most 86400).
     """
 
     storage_dir: Path | None = None
@@ -107,6 +118,8 @@ class ServerSettings:
     public_health: bool = True
     public_docs: bool = True
     trusted_proxies: tuple[str, ...] = ()
+    cors_origins: tuple[str, ...] = ()
+    cors_max_age: int = DEFAULT_CORS_MAX_AGE
 
     def __repr__(self) -> str:
         # API keys are secrets: never show them in logs or tracebacks.
@@ -138,6 +151,14 @@ class ServerSettings:
             ApiKeyAuthenticator(self.api_keys)  # validates the keys
         # Normalized (and validated) so equal settings compare equal.
         object.__setattr__(self, "trusted_proxies", parse_trusted_proxies(self.trusted_proxies))
+        object.__setattr__(self, "cors_origins", parse_cors_origins(self.cors_origins))
+        if not 0 <= self.cors_max_age <= MAX_CORS_MAX_AGE:
+            raise ValueError(f"cors_max_age must be between 0 and {MAX_CORS_MAX_AGE}")
+
+    @property
+    def cors_enabled(self) -> bool:
+        """Whether cross-origin browser access is granted to any origin."""
+        return bool(self.cors_origins)
 
     @property
     def auth_enabled(self) -> bool:
@@ -179,7 +200,9 @@ class ServerSettings:
         ``ANYDOC_RATE_BURST`` (requests at once), ``ANYDOC_API_KEYS`` (comma
         separated keys; unset = no authentication), ``ANYDOC_PUBLIC_HEALTH`` and
         ``ANYDOC_PUBLIC_DOCS`` (``true``/``false``), ``ANYDOC_TRUSTED_PROXIES``
-        (comma separated IP addresses/CIDR networks; unset = no proxy trusted).
+        (comma separated IP addresses/CIDR networks; unset = no proxy trusted),
+        ``ANYDOC_CORS_ORIGINS`` (comma separated origins or ``*``; unset = no
+        cross-origin access) and ``ANYDOC_CORS_MAX_AGE`` (seconds).
         Unset or blank variables keep the defaults.
 
         Raises:
@@ -225,6 +248,18 @@ class ServerSettings:
             proxies = parse_trusted_proxies(env.get(ENV_TRUSTED_PROXIES, ""))
         except ValueError as exc:
             raise ValueError(f"{ENV_TRUSTED_PROXIES}: {exc}") from None
+        try:
+            cors_origins = parse_cors_origins(env.get(ENV_CORS_ORIGINS, ""))
+        except ValueError as exc:
+            raise ValueError(f"{ENV_CORS_ORIGINS}: {exc}") from None
+        cors_max_age = number(ENV_CORS_MAX_AGE)
+        if cors_max_age is not None and not (
+            cors_max_age.is_integer() and 0 <= cors_max_age <= MAX_CORS_MAX_AGE
+        ):
+            raise ValueError(
+                f"{ENV_CORS_MAX_AGE} must be a whole number of seconds between 0 and "
+                f"{MAX_CORS_MAX_AGE}, got {env.get(ENV_CORS_MAX_AGE, '').strip()!r}"
+            )
         storage_mb = number(ENV_MAX_STORAGE_MB)
         max_sessions = number(ENV_MAX_SESSIONS)
         rate = number(ENV_RATE_LIMIT)
@@ -254,4 +289,6 @@ class ServerSettings:
             public_health=flag(ENV_PUBLIC_HEALTH, True),
             public_docs=flag(ENV_PUBLIC_DOCS, True),
             trusted_proxies=proxies,
+            cors_origins=cors_origins,
+            cors_max_age=DEFAULT_CORS_MAX_AGE if cors_max_age is None else int(cors_max_age),
         )
