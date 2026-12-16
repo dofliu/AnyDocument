@@ -80,6 +80,9 @@ dev = [
     "types-PyYAML",
     "types-defusedxml",
     "types-openpyxl",
+    # BSD-3-Clause; numpy >= 2.5 stubs use Python 3.12 `type` statements that mypy
+    # cannot parse with python_version = "3.11" (numpy comes in through ezdxf).
+    "numpy<2.5",
 ]
 
 [tool.hatch.version]
