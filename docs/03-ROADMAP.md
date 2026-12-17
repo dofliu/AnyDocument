@@ -158,7 +158,7 @@
 
 ## Phase 5 — Web 前端
 
-- [ ] **T110 前端骨架**：Vite + TypeScript，檔案上傳、檔案清單、格式路由；Playwright 設定。相依：T100
+- [x] **T110 前端骨架**：Vite + TypeScript，檔案上傳、檔案清單、格式路由；Playwright 設定。相依：T100（`web/`：Vanilla TS + Vite 8、TypeScript 7；hash 路由 `#/`、`#/docs/<id>`、`#/docs/<id>/<view>`，未指定檢視時依格式導向 8 種檢視（pdf/spreadsheet/document/presentation/cad/image/text/viewer，尚未實作者顯示佔位與對應工作編號）；API 基底 `<meta name="anydoc-api-base">` → `VITE_ANYDOC_API_BASE` → `/api`（dev/preview 代理到 `ANYDOC_API_URL`）；API 金鑰存 sessionStorage 以 `X-API-Key` 送出；Vitest 單元測試＋Playwright E2E（同時啟動 `anydoc serve` 與 Vite），`tests/e2e/test_web.py` 由 pytest 執行，缺 npm 或 `node_modules` 時 skip）
 - [ ] **T111 通用檢視器**：分頁渲染影像、縮放、頁面縮圖列、文字搜尋。相依：T110, T101
 - [ ] **T112 PDF 編輯介面**：頁面拖曳排序、旋轉、刪除、合併、註解。相依：T111, T103
 - [ ] **T113 試算表介面**：格線、儲存格編輯、公式列、工作表分頁。相依：T110, T103
@@ -166,6 +166,7 @@
 - [ ] **T115 簡報介面**：投影片列、投影片編輯、放映模式。相依：T110, T103
 - [ ] **T116 CAD 檢視器**：SVG 平移縮放、圖層面板、量測工具。相依：T110, T101, T083
 - [ ] **T117 轉換介面**：選擇目標格式、批次轉換下載 ZIP。相依：T110, T102
+- [ ] **T118 前端 CI 與覆蓋率**：Vitest 覆蓋率（`@vitest/coverage-v8`，門檻 ≥ 85%）、前端 lint/格式檢查（MIT 授權工具），並納入測試報告產生腳本的摘要。相依：T110（由 T110 執行時新增）
 
 ## Phase 6 — 進階與交付
 

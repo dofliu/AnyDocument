@@ -170,6 +170,16 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   （`OPTIONS`＋`Origin`＋`Access-Control-Request-Method`）由 CORS 層直接回應、不需金鑰也不耗速率限制額度，401/429 錯誤帶 CORS 標頭。
   允許方法 GET/HEAD/POST/DELETE、標頭 `Authorization`/`X-API-Key`/`Content-Type`/`If-None-Match`；不使用 cookie，credentials 關閉；
   公開回應標頭 `Content-Disposition`、`ETag`、`Location`、`Retry-After`、`WWW-Authenticate`、`X-RateLimit-*`、`X-Text-*`、`X-Conversion-*`、`X-Converted-Format`。
+- Web 前端（T110）：`web/`，Vanilla TypeScript + Vite（無 UI 框架），`npm ci` 安裝、`npm run dev`/`build`/`test`/`test:e2e`。
+  `src/api.ts`（型別化 API 用戶端；錯誤轉為 `ApiError{status, code, message}`；上傳用 XMLHttpRequest 以回報進度；
+  下載以 fetch 取得 Blob，才能帶 API 金鑰）、`src/router.ts`（hash 路由 `#/`、`#/docs/<id>`、`#/docs/<id>/<view>`，
+  靜態檔即可部署、不需伺服器改寫規則）、`src/formats.ts`（格式 → 檢視：pdf/spreadsheet/document/presentation/cad/image/text/viewer，
+  未知格式用通用檢視器）、`src/views/`（每個檢視為 `render(root, ctx) → cleanup`）。API 基底依序取
+  `<meta name="anydoc-api-base">`、建置變數 `VITE_ANYDOC_API_BASE`、預設 `/api`；`vite`/`vite preview` 將 `/api` 代理到
+  `ANYDOC_API_URL`（預設 `http://127.0.0.1:8000`），同源下不需 CORS；跨來源部署則設定 `ANYDOC_CORS_ORIGINS`（T109）。
+  API 金鑰存於 sessionStorage，以 `X-API-Key` 送出；所有使用者資料以 `textContent` 寫入 DOM。
+  測試：Vitest（jsdom）單元測試於 `web/tests/`，Playwright E2E 於 `web/e2e/`（`playwright.config.ts` 同時啟動 `anydoc serve` 與 Vite），
+  pytest 的 `tests/e2e/test_web.py` 執行型別檢查、單元測試、建置與 E2E（缺 npm 或 `web/node_modules` 時 skip）。
 - API 路由：文件集合為 `/docs`（`POST /docs` 上傳、`/docs/{id}`、`/docs/{id}/download`），因此互動式 API 文件改掛在
   `/api/docs`（Swagger）與 `/api/redoc`，OpenAPI 於 `/openapi.json`；錯誤一律回傳 `{"error": {"code", "message"}}`。
   伺服器相依套件（FastAPI、Uvicorn、python-multipart）為選用 extra `server`。

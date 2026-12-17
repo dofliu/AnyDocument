@@ -25,6 +25,7 @@
 
 ```bash
 pip install -e ".[dev]"
+(cd web && npm ci)          # 前端相依（Phase 5 起；pytest 的 tests/e2e 會執行前端測試）
 ruff check src tests && ruff format --check src tests
 mypy src
 pytest --cov=anydoc --cov-report=term-missing

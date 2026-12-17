@@ -13,3 +13,5 @@ junit.xml
 htmlcov/
 node_modules/
 tests/fixtures/generated/
+web/test-results/
+web/playwright-report/

@@ -14,7 +14,7 @@
 ## 每次執行流程（一次只做一項工作）
 
 1. **同步**：`git fetch origin main && git checkout main && git reset --hard origin/main`（每次都是全新容器，以遠端 `main` 為準）。
-2. **環境**：若 `pyproject.toml` 存在，執行 `pip install -e ".[dev]"`；先跑一次完整測試確認 `main` 目前是綠燈。
+2. **環境**：若 `pyproject.toml` 存在，執行 `pip install -e ".[dev]"`；若 `web/package.json` 存在，執行 `(cd web && npm ci)`（前端測試由 `tests/e2e/test_web.py` 納入 pytest）；先跑一次完整測試確認 `main` 目前是綠燈。
    - 若 `main` 已是紅燈：本次工作改為「修復 main」，修好後依第 6–8 步記錄並推送，**不開始新工作**。
 3. **選工作**：
    - 若有 `[~]` 進行中的項目 → 接續它。
