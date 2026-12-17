@@ -30,6 +30,7 @@ ruff check src tests && ruff format --check src tests
 mypy src
 pytest --cov=anydoc --cov-report=term-missing
 python scripts/make_test_report.py --task T0xx --title "工作標題"   # T005 完成後
+python scripts/selftest.py                 # 端對端自我測試（真實伺服器 + CLI），失敗 ID 列於最後
 ```
 
 ## 4. 測試報告格式
@@ -62,3 +63,11 @@ python scripts/make_test_report.py --task T0xx --title "工作標題"   # T005 �
 ## 跳過的測試與原因
 ## 已知問題 / 後續建議
 ```
+
+## 5. 自我測試（scripts/selftest.py）
+
+- 啟動 `anydoc serve`（空閒埠、暫存儲存區），對 `tests/fixtures/generate.py` 的每個樣本檢查：上傳、格式辨識、`/info`、`/parts`、`/text`、
+  `/render`、所有可用轉換、下載；PDF/DOCX/XLSX/PPTX/DXF 批次編輯＋undo/redo＋無效操作；CAD 查詢端點；多部件轉換；上傳安全；
+  CLI 主要指令；以及**品質探針**（如 `quality.dxf_cjk_text`：不同中文字串的渲染結果必須不同，用來偵測缺字方框）。
+- 每個檢查有固定 ID（例：`convert.docx.pdf`），結果寫入 `build/selftest/results.json` 與 `summary.md`；`--quick` 略過轉換矩陣。
+- Routine 每次執行都跑自我測試；失敗 ID 若尚未出現在 ROADMAP（`selftest: <ID>`），就新增到「待修問題」區（見 CLAUDE.md）。

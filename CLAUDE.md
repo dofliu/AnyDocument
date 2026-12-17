@@ -16,18 +16,25 @@
 1. **同步**：`git fetch origin main && git checkout main && git reset --hard origin/main`（每次都是全新容器，以遠端 `main` 為準）。
 2. **環境**：若 `pyproject.toml` 存在，執行 `pip install -e ".[dev]"`；若 `web/package.json` 存在，執行 `(cd web && npm ci)`（前端測試由 `tests/e2e/test_web.py` 納入 pytest）；先跑一次完整測試確認 `main` 目前是綠燈。
    - 若 `main` 已是紅燈：本次工作改為「修復 main」，修好後依第 6–8 步記錄並推送，**不開始新工作**。
+   - **自我測試**：執行 `python scripts/selftest.py`（啟動真實 API 伺服器與 CLI，逐格式測上傳/渲染/轉換/編輯/安全/品質探針）。
+     對輸出的每個 `FAILED_ID`，若 `docs/03-ROADMAP.md` 尚無含 `selftest: <該 ID>` 的項目，就在「待修問題」區新增一項
+     `T2xx`（編號遞增，寫明現象、影響、`selftest: <ID>`，並註明「由 <日期> 自我測試發現」）。
+     執行中觀察到腳本沒涵蓋的新問題，也比照新增，並盡量在 `scripts/selftest.py` 加一個能自動偵測它的檢查。
+     自我測試失敗本身不阻擋本次工作（已記錄的問題允許存在），新增的待修項目隨本次 commit 一起推送。
 3. **選工作**：
    - 若有 `[~]` 進行中的項目 → 接續它。
-   - 否則選第一個 `[ ]` 且所有相依項目皆為 `[x]` 的工作。
+   - 否則選第一個 `[ ]` 且所有相依項目皆為 `[x]` 的工作（「待修問題」區的 `T2xx` 排在最前面，因此優先處理）。
    - 若工作明顯超過一次可完成的量，先在 ROADMAP 拆成子項（`T0xxa`、`T0xxb`），本次只做第一個子項。
 4. **實作**：遵守架構文件；只做該工作範圍內的事，不順手改無關程式。新增相依套件時寫入 `pyproject.toml`，
    並確認授權不是 AGPL/GPL（見章程 §7）。
 5. **測試**：
    - 為本工作撰寫單元測試＋整合/往返測試，逐條對應 ROADMAP 的驗收條件。
    - 執行 `ruff check`、`ruff format --check`、`mypy src`、完整 `pytest --cov`，**全部必須通過**。
+   - 再跑一次 `python scripts/selftest.py`：不得出現開工時沒有的新失敗（回歸）；若本次工作是 `T2xx`，其 `selftest` 檢查必須通過。
    - 不可刪除、skip 或弱化既有測試來換取通過（外部工具不存在時的 `requires` skip 除外）。
 6. **測試報告**：產生 `docs/test-reports/<YYYY-MM-DD>_<TaskID>.md`（格式見 `docs/04-TESTING.md` §4）並更新 `INDEX.md`。
    T005 完成前請手動依格式撰寫；完成後使用 `python scripts/make_test_report.py`。
+   以 `--note` 附上自我測試結果（例如「自我測試 261/262 通過；失敗：quality.dxf_cjk_text（T201）」）。
 7. **更新文件**：
    - `docs/03-ROADMAP.md`：狀態改為 `[x]`（或 `[~]` / `[!]`）。
    - `docs/01-PROJECT-CHARTER.md` 功能對照表：更新相關功能狀態（✅/🟨）。
