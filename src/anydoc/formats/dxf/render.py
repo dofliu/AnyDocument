@@ -1,4 +1,8 @@
-"""DXF rendering to SVG, PNG and PDF using the ``ezdxf`` drawing add-on."""
+"""DXF rendering to SVG, PNG and PDF using the ``ezdxf`` drawing add-on.
+
+Text characters missing from a style's font (typically CJK) are drawn with a system CJK
+font, see :mod:`anydoc.formats.dxf.fonts`.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +15,8 @@ from ezdxf.addons.drawing.frontend import Frontend
 from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
 from ezdxf.addons.drawing.properties import RenderContext
 from matplotlib.figure import Figure
+
+from anydoc.formats.dxf.fonts import install_cjk_fallback
 
 RENDER_FORMATS = ("svg", "png", "pdf")
 _BLANK_SVG = (
@@ -49,6 +55,7 @@ def render_layout(
     def keep(entity: Any) -> bool:
         return wanted is None or str(entity.dxf.layer) in wanted
 
+    install_cjk_fallback()  # CJK characters missing from the style font use a CJK font
     context = RenderContext(doc)
     if fmt == "svg":
         backend = svg.SVGBackend()
