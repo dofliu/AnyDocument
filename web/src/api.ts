@@ -43,6 +43,66 @@ export interface DocumentInfo {
   download_url: string;
 }
 
+/** Format-independent metadata read from the document (`DocumentDetails.metadata`). */
+export interface DocumentMetadata {
+  format: string;
+  mime: string;
+  title: string | null;
+  author: string | null;
+  created: string | null;
+  modified: string | null;
+  page_count: number | null;
+  extra: Record<string, unknown>;
+}
+
+/** Metadata, part count and render options of a document (`GET /docs/{id}/info`). */
+export interface DocumentDetails {
+  id: string;
+  filename: string;
+  format: string;
+  mime: string;
+  size: number;
+  metadata: DocumentMetadata;
+  part_count: number;
+  capabilities: string[];
+  render: { unit: string; formats: string[] };
+  parts_url: string;
+  text_url: string;
+  render_url: string;
+}
+
+/** The renderable units of a document (`GET /docs/{id}/render`). */
+export interface RenderList {
+  id: string;
+  format: string;
+  /** What a render index addresses: page, layout, frame, image or preview. */
+  unit: string;
+  count: number;
+  formats: string[];
+  urls: string[];
+}
+
+/** A window of the document text (`GET /docs/{id}/text`). */
+export interface TextWindow {
+  id: string;
+  format: string;
+  text: string;
+  offset: number;
+  length: number;
+  total: number;
+  truncated: boolean;
+}
+
+/** Options of {@link ApiClient.render}. */
+export interface RenderOptions {
+  /** Longest side of a raster image in pixels (16–4096, server default 1024). */
+  size?: number;
+  /** Image format (`png` by default; `svg` only for SVG/DXF/DWG). */
+  format?: "png" | "jpeg" | "webp" | "svg";
+  /** Aborts the request. */
+  signal?: AbortSignal;
+}
+
 /** An error reported by the API (`{"error": {"code", "message"}}`). */
 export class ApiError extends Error {
   readonly status: number;
@@ -156,6 +216,45 @@ export class ApiClient {
   /** `DELETE /docs/{id}`. */
   deleteDocument(id: string): Promise<void> {
     return this.request<void>("DELETE", `/docs/${encodeURIComponent(id)}`);
+  }
+
+  /** `GET /docs/{id}/info` — metadata, part count, capabilities and render options. */
+  info(id: string): Promise<DocumentDetails> {
+    return this.request<DocumentDetails>("GET", `/docs/${encodeURIComponent(id)}/info`);
+  }
+
+  /** `GET /docs/{id}/render` — unit kind and count of the renderable units. */
+  renderList(id: string): Promise<RenderList> {
+    return this.request<RenderList>("GET", `/docs/${encodeURIComponent(id)}/render`);
+  }
+
+  /** `GET /docs/{id}/text` — the document text, optionally a character window. */
+  text(id: string, window: { offset?: number; limit?: number } = {}): Promise<TextWindow> {
+    const query = new URLSearchParams();
+    if (window.offset !== undefined) query.set("offset", String(window.offset));
+    if (window.limit !== undefined) query.set("limit", String(window.limit));
+    const qs = query.toString();
+    const suffix = qs ? `?${qs}` : "";
+    return this.request<TextWindow>("GET", `/docs/${encodeURIComponent(id)}/text${suffix}`);
+  }
+
+  /**
+   * `GET /docs/{id}/render/{part}` — one page, layout or frame (0-based) as an image.
+   *
+   * Fetched as a Blob (an `<img src>` cannot carry the API key header).
+   */
+  async render(id: string, part: number, options: RenderOptions = {}): Promise<Blob> {
+    const query = new URLSearchParams();
+    if (options.size !== undefined) query.set("size", String(options.size));
+    if (options.format !== undefined) query.set("format", options.format);
+    const qs = query.toString();
+    const suffix = qs ? `?${qs}` : "";
+    const response = await this.fetchImpl(
+      this.url(`/docs/${encodeURIComponent(id)}/render/${part}${suffix}`),
+      { headers: this.headers(), ...(options.signal ? { signal: options.signal } : {}) },
+    );
+    if (!response.ok) throw await errorFromResponse(response);
+    return response.blob();
   }
 
   /**

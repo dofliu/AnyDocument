@@ -214,3 +214,41 @@ describe("ApiClient.upload", () => {
     await expect(aborted).rejects.toMatchObject({ code: "aborted" });
   });
 });
+
+describe("ApiClient viewing endpoints (T111)", () => {
+  it("reads document details and the render list", async () => {
+    const details = { id: "abc", part_count: 2, render: { unit: "page", formats: ["png"] } };
+    const list = { id: "abc", format: "pdf", unit: "page", count: 2, formats: ["png"], urls: [] };
+    const { api, calls } = client([jsonResponse(details), jsonResponse(list)], "secret-key-12345");
+    expect((await api.info("a/b")).part_count).toBe(2);
+    expect((await api.renderList("abc")).count).toBe(2);
+    expect(calls.map((c) => c.url)).toEqual(["/api/docs/a%2Fb/info", "/api/docs/abc/render"]);
+    expect((calls[0]?.init.headers as Record<string, string>)["X-API-Key"]).toBe("secret-key-12345");
+  });
+
+  it("requests text windows", async () => {
+    const window = { id: "abc", format: "txt", text: "中文", offset: 0, length: 2, total: 2, truncated: false };
+    const { api, calls } = client([jsonResponse(window), jsonResponse(window)]);
+    expect((await api.text("abc")).text).toBe("中文");
+    await api.text("abc", { offset: 5, limit: 100 });
+    expect(calls.map((c) => c.url)).toEqual(["/api/docs/abc/text", "/api/docs/abc/text?offset=5&limit=100"]);
+  });
+
+  it("fetches rendered images as blobs with the API key", async () => {
+    const png = new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "Content-Type": "image/png" } });
+    const { api, calls } = client([png, new Response("x")], "secret-key-12345");
+    const blob = await api.render("abc", 3, { size: 512, format: "png" });
+    expect(blob.size).toBe(4);
+    expect(calls[0]?.url).toBe("/api/docs/abc/render/3?size=512&format=png");
+    expect((calls[0]?.init.headers as Record<string, string>)["X-API-Key"]).toBe("secret-key-12345");
+    await api.render("abc", 0);
+    expect(calls[1]?.url).toBe("/api/docs/abc/render/0");
+  });
+
+  it("raises API errors of failed renders", async () => {
+    const { api } = client([
+      jsonResponse({ error: { code: "external_tool_missing", message: "LibreOffice missing" } }, 501),
+    ]);
+    await expect(api.render("abc", 0)).rejects.toMatchObject({ status: 501, code: "external_tool_missing" });
+  });
+});

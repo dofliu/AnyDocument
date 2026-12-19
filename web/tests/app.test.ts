@@ -184,7 +184,14 @@ describe("document view (format routing)", () => {
     expect(tid("doc-title")?.textContent).toBe(filename);
     expect(tid("doc-format")?.textContent).toBe(format.toUpperCase());
     expect(tid(`view-tab-${view}`)?.getAttribute("aria-current")).toBe("page");
-    expect(tid("view-host")?.textContent).toMatch(/將於 T11\d 實作/);
+    if (["image", "text", "viewer"].includes(view)) {
+      // Served by the generic viewer (T111).
+      expect(tid("viewer")).not.toBeNull();
+      expect(tid("text-pane")?.hidden).toBe(view !== "text");
+    } else {
+      expect(tid("viewer")).toBeNull();
+      expect(tid("view-host")?.textContent).toMatch(/將於 T11\d 實作/);
+    }
   });
 
   it("offers the generic viewer next to the routed view", async () => {

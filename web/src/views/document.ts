@@ -1,13 +1,18 @@
 /**
  * Document workspace: resolves the view of a document from its format (format
- * routing) and hosts that view. The concrete viewers/editors arrive in T111–T117;
- * until then each view shows a placeholder with the document's details.
+ * routing) and hosts that view. The generic viewer (T111) serves the `viewer`,
+ * `image` and `text` views; the editors of T112–T117 show a placeholder until
+ * they are implemented.
  */
 
 import type { AppContext } from "../context";
 import { h, saveBlob } from "../dom";
 import { formatBytes, VIEW_LABELS, VIEW_TASKS, viewForFormat, type ViewName } from "../formats";
 import { describeError, formatTime } from "./home";
+import { renderViewer } from "./viewer";
+
+/** Views served by the generic paged viewer (T111). */
+const VIEWER_VIEWS: ReadonlySet<ViewName> = new Set<ViewName>(["viewer", "image", "text"]);
 
 /** Render the workspace of document `id` with `view` (null = routed by format). */
 export function renderDocument(
@@ -17,6 +22,7 @@ export function renderDocument(
   view: ViewName | null,
 ): () => void {
   let disposed = false;
+  let disposeView: (() => void) | null = null;
   const status = h("p", { class: "muted", text: "載入中…", attrs: { "data-testid": "doc-status" } });
   root.append(status);
 
@@ -58,6 +64,7 @@ export function renderDocument(
           },
         },
       });
+      const viewHost = h("div", { class: "view-host", attrs: { "data-testid": "view-host" } });
       root.append(
         h(
           "section",
@@ -81,16 +88,19 @@ export function renderDocument(
             h("dd", { text: formatTime(doc.expires) }),
           ),
           tabs,
-          h(
-            "div",
-            { class: "view-host", attrs: { "data-testid": "view-host" } },
-            h("p", {
-              class: "placeholder",
-              text: `「${VIEW_LABELS[view]}」介面將於 ${VIEW_TASKS[view]} 實作。`,
-            }),
-          ),
+          viewHost,
         ),
       );
+      if (VIEWER_VIEWS.has(view)) {
+        disposeView = renderViewer(viewHost, ctx, doc, { textFirst: view === "text" });
+      } else {
+        viewHost.append(
+          h("p", {
+            class: "placeholder",
+            text: `「${VIEW_LABELS[view]}」介面將於 ${VIEW_TASKS[view]} 實作；可先使用「${VIEW_LABELS.viewer}」分頁瀏覽。`,
+          }),
+        );
+      }
     },
     (error: unknown) => {
       if (disposed) return;
@@ -102,5 +112,6 @@ export function renderDocument(
 
   return () => {
     disposed = true;
+    disposeView?.();
   };
 }

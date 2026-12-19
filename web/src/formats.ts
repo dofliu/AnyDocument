@@ -1,8 +1,9 @@
 /**
  * Format routing: which workspace view opens a document of a given format.
  *
- * Every format id reported by `GET /formats` maps to one view. Views that are
- * not implemented yet show a placeholder; the routing itself is stable so the
+ * Every format id reported by `GET /formats` maps to one view. The `image`,
+ * `text` and `viewer` views are served by the generic viewer (T111); editors that
+ * are not implemented yet show a placeholder; the routing itself is stable so the
  * viewers and editors of later tasks plug into it.
  */
 
