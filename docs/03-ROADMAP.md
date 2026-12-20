@@ -16,6 +16,7 @@
 
 - [x] **T201 DXF 中文文字渲染成方框**：DXF/DWG 渲染（PNG/SVG/PDF）時中文 TEXT/MTEXT 全部顯示為相同的方框（缺字形），系統已有 CJK 字型（如 WenQuanYi）仍未使用；需讓 ezdxf drawing 的字型對應可找到 CJK 字型（優先系統字型，找不到時使用 `tests/fixtures/fonts` 同授權的後備字型或明確降級並記錄警告），並加回歸測試比較不同中文字串的渲染結果。selftest: `quality.dxf_cjk_text`。相依：T020（由 2026-12-17 自我測試發現）
   - 完成（2026-12-18）：新增 `anydoc.formats.dxf.fonts` 逐字元 CJK 後備字型（`ANYDOC_CJK_FONT` → matplotlib 已知 CJK 字族 → 常見安裝路徑），缺字以後備字型繪製並依大寫高度縮放；找不到時記錄警告並維持原行為。
+- [ ] **T202 並行渲染使伺服器崩潰**：同一時間對 `GET /docs/{id}/render/{part}` 發出多個請求（瀏覽器檢視器同時載入頁面與縮圖時即會發生）會讓 `anydoc serve` 行程以 `corrupted double-linked list` 等記憶體錯誤崩潰（pypdfium2/PDFium 非執行緒安全，伺服器在執行緒池中並行呼叫）；影響：任何使用者可讓服務中斷（可用性/DoS），前端 E2E 偶發失敗（T111 報告所記錄的偶發失敗即此原因）。需讓所有 PDFium 呼叫（渲染、縮圖、OCR 前渲染、PDF→影像轉換等）以全域鎖序列化或改用行程隔離，並加回歸測試（多執行緒並行渲染同一/不同 PDF 不失敗）。selftest: `quality.concurrent_render`。相依：T101（由 2026-12-20 執行 T112a 時發現）
 
 ## Phase 0 — 專案基礎
 
@@ -168,7 +169,9 @@
 
 - [x] **T110 前端骨架**：Vite + TypeScript，檔案上傳、檔案清單、格式路由；Playwright 設定。相依：T100（`web/`：Vanilla TS + Vite 8、TypeScript 7；hash 路由 `#/`、`#/docs/<id>`、`#/docs/<id>/<view>`，未指定檢視時依格式導向 8 種檢視（pdf/spreadsheet/document/presentation/cad/image/text/viewer，尚未實作者顯示佔位與對應工作編號）；API 基底 `<meta name="anydoc-api-base">` → `VITE_ANYDOC_API_BASE` → `/api`（dev/preview 代理到 `ANYDOC_API_URL`）；API 金鑰存 sessionStorage 以 `X-API-Key` 送出；Vitest 單元測試＋Playwright E2E（同時啟動 `anydoc serve` 與 Vite），`tests/e2e/test_web.py` 由 pytest 執行，缺 npm 或 `node_modules` 時 skip）
 - [x] **T111 通用檢視器**：分頁渲染影像、縮放、頁面縮圖列、文字搜尋。相依：T110, T101（`web/src/views/viewer.ts`＋純邏輯 `web/src/viewer-model.ts`；`viewer`/`image`/`text` 三種檢視共用，純文字檢視預設開啟文字窗格；影像以 `fetch` 取 Blob（帶 `X-API-Key`）經 object URL 顯示，最近 12 張快取、離開時釋放，相同請求去重；縮放 25%–400%（9 級、`+`/`-` 鍵、符合寬度、100%），100% = 最長邊 800 CSS px，請求解析度依 devicePixelRatio（上限 3）以 256px 級距取整、上限 4096，小於請求尺寸的原圖維持原尺寸；縮圖 160px、IntersectionObserver 延遲載入、單頁時隱藏；方向鍵/PageUp/PageDown/Home/End 換頁；搜尋載入 `/text` 前 2,000,000 字，不分大小寫、查詢中的空白可跨行、最多標示 1000 筆；渲染失敗（如缺 LibreOffice 501）時顯示錯誤並改開文字窗格；限制：搜尋結果無法對應頁碼（見 T119）、頁碼不寫入網址）
-- [ ] **T112 PDF 編輯介面**：頁面拖曳排序、旋轉、刪除、合併、註解。相依：T111, T103
+- [~] **T112 PDF 編輯介面**：頁面拖曳排序、旋轉、刪除、合併、註解。相依：T111, T103（工作量過大，由 T112a 執行時拆為 T112a–T112b）
+  - [x] **T112a 頁面操作與復原**：頁面格線（縮圖逐一渲染）、點選/Ctrl/Shift 多選、拖曳排序、前移/後移、左右旋轉、刪除（不可刪除全部頁面）、復原/重做（伺服器版本歷史）與鍵盤快捷鍵。相依：T111, T103a（`web/src/views/pdf-editor.ts`＋純邏輯 `web/src/pdf-editor-model.ts`；每個動作即一次 `POST /edit`（`reorder_pages`/`rotate_pages`/`delete_pages`），完成後重新讀取 `/render` 與 `/history`；拖曳以 HTML5 DnD，游標在縮圖左/右半決定放在前/後；快捷鍵 Ctrl+Z/Ctrl+Y/Ctrl+Shift+Z、Ctrl+A、Esc、Delete、Alt+←/→、←/→（Shift 範圍）；復原/重做按鈕提示下一步的操作名稱；縮圖渲染一次只送一個請求（見 T202））
+  - [ ] **T112b 合併與註解**：合併其他 PDF 工作階段（從文件清單選擇或上傳後附加，`merge`）、插入空白頁，以及在頁面上點選/框選位置新增螢光標記、文字註解、矩形與印章（`add_highlight`/`add_text_annotation`/`add_rectangle`/`add_stamp`，畫面座標換算 PDF 點座標）、移除註解。相依：T112a
 - [ ] **T113 試算表介面**：格線、儲存格編輯、公式列、工作表分頁。相依：T110, T103
 - [ ] **T114 文書編輯介面**：段落/格式編輯、尋找取代。相依：T110, T103
 - [ ] **T115 簡報介面**：投影片列、投影片編輯、放映模式。相依：T110, T103

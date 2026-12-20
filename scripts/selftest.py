@@ -413,6 +413,58 @@ def check_quality(t: SelfTest) -> None:
     t.check("quality.dxf_cjk_text", "品質", "DXF 中文文字渲染出字形", cjk_text)
 
 
+def check_concurrency(t: SelfTest) -> None:
+    """Parallel renders, as a browser issues them, must not fail or crash the server.
+
+    Runs against its own server instance so a crash cannot affect other checks.
+    """
+    import concurrent.futures
+
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    buf = io.BytesIO()
+    pdf = canvas.Canvas(buf, pagesize=A4)
+    for page in range(4):
+        for line in range(40):
+            pdf.drawString(
+                40, 800 - line * 19, f"Page {page + 1} line {line + 1} AnyDocument parallel render"
+            )
+        pdf.showPage()
+    pdf.save()
+
+    def parallel_render() -> str:
+        with (
+            tempfile.TemporaryDirectory(prefix="anydoc-selftest-conc-") as storage,
+            api_server(Path(storage)) as base,
+            httpx.Client(base_url=base, timeout=60) as client,
+        ):
+            response = client.post("/docs", files={"file": ("pages.pdf", buf.getvalue())})
+            expect(response.status_code == 201, f"upload HTTP {response.status_code}")
+            doc_id = response.json()["id"]
+            requests = [(page, size) for _ in range(4) for page in range(4) for size in (160, 1024)]
+
+            def render(item: tuple[int, int]) -> int:
+                try:
+                    reply = client.get(f"/docs/{doc_id}/render/{item[0]}", params={"size": item[1]})
+                except httpx.HTTPError:
+                    return 0
+                return reply.status_code
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                codes = list(pool.map(render, requests))
+            failed = [code for code in codes if code != 200]
+            try:
+                alive = client.get("/health").status_code == 200
+            except httpx.HTTPError:
+                alive = False
+            expect(alive, f"server died during parallel renders ({len(failed)} failed)")
+            expect(not failed, f"{len(failed)}/{len(codes)} parallel renders failed: {failed[:5]}")
+            return f"{len(codes)} parallel renders OK"
+
+    t.check("quality.concurrent_render", "品質", "並行渲染不失敗、不使伺服器崩潰", parallel_render)
+
+
 def check_cli(t: SelfTest, samples: dict[str, Path]) -> None:
     work = t.out / "cli"
     work.mkdir(exist_ok=True)
@@ -491,6 +543,7 @@ def main() -> int:
             check_multipart(t, ids)
             check_security(t)
             check_quality(t)
+        check_concurrency(t)
         check_cli(t, samples)
 
     results = t.results

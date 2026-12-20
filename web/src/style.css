@@ -104,9 +104,37 @@ button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent);
 .text-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.6; }
 .text-body mark { background: #ffe58a; color: #1d2230; }
 .text-body mark.current { background: #ff9f43; outline: 2px solid #ff9f43; }
+.pdf-editor { display: flex; flex-direction: column; gap: 8px; }
+.pdf-editor .hint { margin: 0; font-size: 0.85rem; }
+.page-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px;
+  padding: 12px; min-height: 40vh; max-height: 75vh; overflow-y: auto;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+}
+.page-grid:focus-visible { outline: 2px solid var(--accent); }
+.page-tile {
+  position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 8px; border: 2px solid transparent; border-radius: 8px; cursor: grab; user-select: none;
+}
+.page-tile:hover { border-color: var(--border); }
+.page-tile.selected { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.page-tile.dragging { opacity: 0.4; }
+.page-tile.drop-before::before, .page-tile.drop-after::after {
+  content: ""; position: absolute; top: 4px; bottom: 4px; width: 4px; border-radius: 2px; background: var(--accent);
+}
+.page-tile.drop-before::before { left: -8px; }
+.page-tile.drop-after::after { right: -8px; }
+.page-tile-image { display: flex; align-items: center; justify-content: center; width: 100%; height: 160px; }
+.page-tile-image img { max-width: 100%; max-height: 160px; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25); }
+.page-tile[data-loaded="error"] .page-tile-image { color: var(--danger); font-size: 0.8rem; }
+.page-tile-number { font-size: 0.85rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pdf-editor[aria-busy="true"] .page-grid { opacity: 0.6; }
 @media (max-width: 640px) {
   .viewer-body, .viewer-body.with-text, .viewer-body:has(> .thumbs[hidden]), .viewer-body.with-text:has(> .thumbs[hidden]) { grid-template-columns: minmax(0, 1fr); }
   .thumbs { flex-direction: row; overflow-x: auto; max-height: none; }
+  .page-grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; padding: 8px; }
+  .page-tile-image { height: 120px; }
+  .page-tile-image img { max-height: 120px; }
 
   .doc-table thead { display: none; }
   .doc-table tr { display: block; border-bottom: 1px solid var(--border); padding: 6px 0; }

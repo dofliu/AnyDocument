@@ -322,8 +322,8 @@ describe("generic viewer", () => {
   });
 
   it("shows a placeholder with a viewer hint for editors not built yet", async () => {
-    await mount({ count: 1 }, "#/docs/d1/pdf");
-    await vi.waitFor(() => expect(tid("view-host")?.textContent).toContain("將於 T112 實作"));
+    await mount({ count: 1, format: "xlsx" }, "#/docs/d1/spreadsheet");
+    await vi.waitFor(() => expect(tid("view-host")?.textContent).toContain("將於 T113 實作"));
     expect(tid("view-host")?.textContent).toContain("檢視器");
     expect(tid("viewer")).toBeNull();
   });

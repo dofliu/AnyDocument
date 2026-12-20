@@ -103,6 +103,45 @@ export interface RenderOptions {
   signal?: AbortSignal;
 }
 
+/** One edit operation (`POST /docs/{id}/edit`), e.g. `{op: "rotate_pages", params: {angle: 90}}`. */
+export interface EditOperation {
+  op: string;
+  params?: Record<string, unknown>;
+}
+
+/** The document after an edit, undo or redo. */
+export interface EditResult {
+  id: string;
+  version: number;
+  size: number;
+  /** Operations applied (or reverted). */
+  operations: string[];
+  can_undo: boolean;
+  can_redo: boolean;
+  download_url: string;
+}
+
+/** A version reachable with undo or redo (`GET /docs/{id}/history`). */
+export interface VersionInfo {
+  version: number;
+  operations: string[];
+  time: string;
+  size: number;
+}
+
+/** The edit history of a document (`GET /docs/{id}/history`). */
+export interface EditHistory {
+  id: string;
+  /** Current version (0 = as uploaded). */
+  version: number;
+  can_undo: boolean;
+  can_redo: boolean;
+  /** Earlier versions, most recent last. */
+  undo: VersionInfo[];
+  /** Undone versions, next redo last. */
+  redo: VersionInfo[];
+}
+
 /** An error reported by the API (`{"error": {"code", "message"}}`). */
 export class ApiError extends Error {
   readonly status: number;
@@ -182,12 +221,13 @@ export class ApiClient {
     return key ? { ...extra, "X-API-Key": key } : { ...extra };
   }
 
-  private async request<T>(method: string, path: string, init: RequestInit = {}): Promise<T> {
-    const response = await this.fetchImpl(this.url(path), {
-      ...init,
-      method,
-      headers: this.headers({ Accept: "application/json" }),
-    });
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const init: RequestInit = { method, headers: this.headers({ Accept: "application/json" }) };
+    if (body !== undefined) {
+      init.headers = this.headers({ Accept: "application/json", "Content-Type": "application/json" });
+      init.body = JSON.stringify(body);
+    }
+    const response = await this.fetchImpl(this.url(path), init);
     if (!response.ok) throw await errorFromResponse(response);
     if (response.status === 204) return undefined as T;
     return (await response.json()) as T;
@@ -236,6 +276,26 @@ export class ApiClient {
     const qs = query.toString();
     const suffix = qs ? `?${qs}` : "";
     return this.request<TextWindow>("GET", `/docs/${encodeURIComponent(id)}/text${suffix}`);
+  }
+
+  /** `POST /docs/{id}/edit` — apply operations in order as one undoable step (all or nothing). */
+  edit(id: string, operations: EditOperation[]): Promise<EditResult> {
+    return this.request<EditResult>("POST", `/docs/${encodeURIComponent(id)}/edit`, { operations });
+  }
+
+  /** `GET /docs/{id}/history` — current version and the versions reachable with undo/redo. */
+  history(id: string): Promise<EditHistory> {
+    return this.request<EditHistory>("GET", `/docs/${encodeURIComponent(id)}/history`);
+  }
+
+  /** `POST /docs/{id}/undo` — revert the last edit step (409 `nothing_to_undo` when none). */
+  undo(id: string): Promise<EditResult> {
+    return this.request<EditResult>("POST", `/docs/${encodeURIComponent(id)}/undo`);
+  }
+
+  /** `POST /docs/{id}/redo` — re-apply the last undone step. */
+  redo(id: string): Promise<EditResult> {
+    return this.request<EditResult>("POST", `/docs/${encodeURIComponent(id)}/redo`);
   }
 
   /**

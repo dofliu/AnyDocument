@@ -96,6 +96,52 @@ describe("ApiClient", () => {
   });
 });
 
+describe("ApiClient editing", () => {
+  const RESULT = {
+    id: "abc",
+    version: 1,
+    size: 10,
+    operations: ["rotate_pages"],
+    can_undo: true,
+    can_redo: false,
+    download_url: "/docs/abc/download",
+  };
+
+  it("posts edit operations as JSON with the API key", async () => {
+    const { api, calls } = client([jsonResponse(RESULT)], "secret-key-0123456789");
+    const result = await api.edit("a/b", [{ op: "rotate_pages", params: { angle: 90, pages: [0] } }]);
+    expect(result.version).toBe(1);
+    expect(calls[0]?.url).toBe("/api/docs/a%2Fb/edit");
+    expect(calls[0]?.init.method).toBe("POST");
+    const headers = calls[0]?.init.headers as Record<string, string>;
+    expect(headers["Content-Type"]).toBe("application/json");
+    expect(headers["X-API-Key"]).toBe("secret-key-0123456789");
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
+      operations: [{ op: "rotate_pages", params: { angle: 90, pages: [0] } }],
+    });
+  });
+
+  it("reads the history and posts undo/redo without a body", async () => {
+    const history = { id: "abc", version: 1, can_undo: true, can_redo: false, undo: [], redo: [] };
+    const { api, calls } = client([jsonResponse(history), jsonResponse(RESULT), jsonResponse(RESULT)]);
+    expect((await api.history("abc")).version).toBe(1);
+    await api.undo("abc");
+    await api.redo("abc");
+    expect(calls.map((c) => `${c.init.method} ${c.url}`)).toEqual([
+      "GET /api/docs/abc/history",
+      "POST /api/docs/abc/undo",
+      "POST /api/docs/abc/redo",
+    ]);
+    expect(calls[1]?.init.body).toBeUndefined();
+    expect((calls[1]?.init.headers as Record<string, string>)["Content-Type"]).toBeUndefined();
+  });
+
+  it("reports edit errors", async () => {
+    const { api } = client([jsonResponse({ error: { code: "nothing_to_undo", message: "Nothing to undo" } }, 409)]);
+    await expect(api.undo("abc")).rejects.toMatchObject({ status: 409, code: "nothing_to_undo" });
+  });
+});
+
 describe("errorFromResponse", () => {
   it("keeps the status text for non-JSON bodies", async () => {
     const error = await errorFromResponse(new Response("<html>", { status: 502, statusText: "Bad Gateway" }));

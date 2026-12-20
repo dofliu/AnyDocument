@@ -188,6 +188,10 @@ describe("document view (format routing)", () => {
       // Served by the generic viewer (T111).
       expect(tid("viewer")).not.toBeNull();
       expect(tid("text-pane")?.hidden).toBe(view !== "text");
+    } else if (view === "pdf") {
+      // Served by the PDF page editor (T112a).
+      expect(tid("pdf-editor")).not.toBeNull();
+      expect(tid("viewer")).toBeNull();
     } else {
       expect(tid("viewer")).toBeNull();
       expect(tid("view-host")?.textContent).toMatch(/將於 T11\d 實作/);

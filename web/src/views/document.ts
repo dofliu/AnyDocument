@@ -1,14 +1,15 @@
 /**
  * Document workspace: resolves the view of a document from its format (format
  * routing) and hosts that view. The generic viewer (T111) serves the `viewer`,
- * `image` and `text` views; the editors of T112–T117 show a placeholder until
- * they are implemented.
+ * `image` and `text` views and the PDF page editor (T112a) the `pdf` view; the
+ * editors of T113–T117 show a placeholder until they are implemented.
  */
 
 import type { AppContext } from "../context";
 import { h, saveBlob } from "../dom";
 import { formatBytes, VIEW_LABELS, VIEW_TASKS, viewForFormat, type ViewName } from "../formats";
 import { describeError, formatTime } from "./home";
+import { renderPdfEditor } from "./pdf-editor";
 import { renderViewer } from "./viewer";
 
 /** Views served by the generic paged viewer (T111). */
@@ -91,7 +92,9 @@ export function renderDocument(
           viewHost,
         ),
       );
-      if (VIEWER_VIEWS.has(view)) {
+      if (view === "pdf" && doc.format === "pdf") {
+        disposeView = renderPdfEditor(viewHost, ctx, doc);
+      } else if (VIEWER_VIEWS.has(view)) {
         disposeView = renderViewer(viewHost, ctx, doc, { textFirst: view === "text" });
       } else {
         viewHost.append(
