@@ -16,7 +16,8 @@
 
 - [x] **T201 DXF 中文文字渲染成方框**：DXF/DWG 渲染（PNG/SVG/PDF）時中文 TEXT/MTEXT 全部顯示為相同的方框（缺字形），系統已有 CJK 字型（如 WenQuanYi）仍未使用；需讓 ezdxf drawing 的字型對應可找到 CJK 字型（優先系統字型，找不到時使用 `tests/fixtures/fonts` 同授權的後備字型或明確降級並記錄警告），並加回歸測試比較不同中文字串的渲染結果。selftest: `quality.dxf_cjk_text`。相依：T020（由 2026-12-17 自我測試發現）
   - 完成（2026-12-18）：新增 `anydoc.formats.dxf.fonts` 逐字元 CJK 後備字型（`ANYDOC_CJK_FONT` → matplotlib 已知 CJK 字族 → 常見安裝路徑），缺字以後備字型繪製並依大寫高度縮放；找不到時記錄警告並維持原行為。
-- [ ] **T202 並行渲染使伺服器崩潰**：同一時間對 `GET /docs/{id}/render/{part}` 發出多個請求（瀏覽器檢視器同時載入頁面與縮圖時即會發生）會讓 `anydoc serve` 行程以 `corrupted double-linked list` 等記憶體錯誤崩潰（pypdfium2/PDFium 非執行緒安全，伺服器在執行緒池中並行呼叫）；影響：任何使用者可讓服務中斷（可用性/DoS），前端 E2E 偶發失敗（T111 報告所記錄的偶發失敗即此原因）。需讓所有 PDFium 呼叫（渲染、縮圖、OCR 前渲染、PDF→影像轉換等）以全域鎖序列化或改用行程隔離，並加回歸測試（多執行緒並行渲染同一/不同 PDF 不失敗）。selftest: `quality.concurrent_render`。相依：T101（由 2026-12-20 執行 T112a 時發現）
+- [x] **T202 並行渲染使伺服器崩潰**：同一時間對 `GET /docs/{id}/render/{part}` 發出多個請求（瀏覽器檢視器同時載入頁面與縮圖時即會發生）會讓 `anydoc serve` 行程以 `corrupted double-linked list` 等記憶體錯誤崩潰（pypdfium2/PDFium 非執行緒安全，伺服器在執行緒池中並行呼叫）；影響：任何使用者可讓服務中斷（可用性/DoS），前端 E2E 偶發失敗（T111 報告所記錄的偶發失敗即此原因）。需讓所有 PDFium 呼叫（渲染、縮圖、OCR 前渲染、PDF→影像轉換等）以全域鎖序列化或改用行程隔離，並加回歸測試（多執行緒並行渲染同一/不同 PDF 不失敗）。selftest: `quality.concurrent_render`。相依：T101（由 2026-12-20 執行 T112a 時發現）
+  - 完成（2026-12-21）：新增 `anydoc.formats.pdf.pdfium`（`PDFIUM_LOCK` 全域可重入鎖、`render_pages` 在鎖內開檔/渲染/複製影像/關閉所有原生物件），`PdfDocument.render_page`（檢視、縮圖、PDF→影像轉換）、OCR 前渲染、遮蔽全部改走此入口。
 
 ## Phase 0 — 專案基礎
 

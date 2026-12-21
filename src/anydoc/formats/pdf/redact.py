@@ -17,12 +17,12 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 import pdfplumber
-import pypdfium2
 from PIL import Image, ImageDraw
 from pypdf import PdfReader, PdfWriter
 
 from anydoc.core.errors import CorruptFileError, OperationNotSupportedError
 from anydoc.formats.pdf.pages import _dump, _reader
+from anydoc.formats.pdf.pdfium import render_pages
 
 __all__ = ["RedactResult", "find_text", "redact_pdf", "verify_redaction"]
 
@@ -183,32 +183,28 @@ def redact_pdf(
     if not boxes:
         return RedactResult(data=data, pages_redacted=[], regions=0, matches=0)
 
-    pdfium = pypdfium2.PdfDocument(data, password=password or None)
     writer = PdfWriter()
     scale = dpi / 72.0
-    try:
-        for i in range(count):
-            if i not in boxes:
-                writer.add_page(reader.pages[i])
-                continue
-            bitmap = pdfium[i].render(scale=scale)
-            img = bitmap.to_pil().convert("RGB")
-            draw = ImageDraw.Draw(img)
-            for x0, y0, x1, y1 in boxes[i]:
-                draw.rectangle(
-                    [
-                        (x0 - padding) * scale,
-                        (y0 - padding) * scale,
-                        (x1 + padding) * scale,
-                        (y1 + padding) * scale,
-                    ],
-                    fill=(0, 0, 0),
-                )
-            buf = io.BytesIO()
-            Image.Image.save(img, buf, format="PDF", resolution=dpi)
-            writer.add_page(PdfReader(buf).pages[0])
-    finally:
-        pdfium.close()
+    for i in range(count):
+        if i not in boxes:
+            writer.add_page(reader.pages[i])
+            continue
+        (rendered,) = render_pages(data, [i], scale=scale, password=password)
+        img = rendered.convert("RGB")
+        draw = ImageDraw.Draw(img)
+        for x0, y0, x1, y1 in boxes[i]:
+            draw.rectangle(
+                [
+                    (x0 - padding) * scale,
+                    (y0 - padding) * scale,
+                    (x1 + padding) * scale,
+                    (y1 + padding) * scale,
+                ],
+                fill=(0, 0, 0),
+            )
+        buf = io.BytesIO()
+        Image.Image.save(img, buf, format="PDF", resolution=dpi)
+        writer.add_page(PdfReader(buf).pages[0])
     if reader.metadata:
         writer.add_metadata({k: str(v) for k, v in reader.metadata.items()})
     out = _dump(writer)

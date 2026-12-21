@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pdfplumber
-import pypdfium2
 from pypdf import PdfReader
 
 from anydoc.core.errors import CorruptFileError, OperationNotSupportedError
@@ -22,6 +21,7 @@ from anydoc.formats.pdf import compress as compress_ops
 from anydoc.formats.pdf import forms as forms_ops
 from anydoc.formats.pdf import ocr as ocr_ops
 from anydoc.formats.pdf import pages as pages_ops
+from anydoc.formats.pdf import pdfium as pdfium_ops
 from anydoc.formats.pdf import redact as redact_ops
 from anydoc.formats.pdf import security as security_ops
 from anydoc.formats.pdf import stamp as stamp_ops
@@ -175,20 +175,9 @@ class PdfDocument:
         if factor <= 0:
             raise ValueError("dpi/scale must be positive")
         self._require_unlocked()
-        try:
-            pdf = pypdfium2.PdfDocument(self._data, password=self._password or None)
-        except Exception as exc:
-            raise CorruptFileError(f"Cannot render PDF: {exc}") from exc
-        try:
-            if not 0 <= index < len(pdf):
-                raise IndexError(f"No such page: {index}")
-            page = pdf[index]
-            try:
-                image = page.render(scale=factor).to_pil()
-            finally:
-                page.close()
-        finally:
-            pdf.close()
+        (image,) = pdfium_ops.render_pages(
+            self._data, [index], scale=factor, password=self._password
+        )
         buf = io.BytesIO()
         image.save(buf, format="PNG", dpi=(factor * 72.0, factor * 72.0))
         data = buf.getvalue()

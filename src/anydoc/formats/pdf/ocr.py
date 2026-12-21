@@ -14,12 +14,11 @@ import subprocess
 from collections.abc import Callable, Iterable
 from typing import Any
 
-import pypdfium2
 from pypdf import PdfReader, PdfWriter
 
-from anydoc.core.errors import CorruptFileError
 from anydoc.external.tools import ExternalToolError, require_tool, run_tool, temp_workdir
 from anydoc.formats.pdf.pages import _check, _dump, _reader
+from anydoc.formats.pdf.pdfium import render_pages
 
 __all__ = ["DEFAULT_LANG", "list_ocr_languages", "ocr_pdf"]
 
@@ -44,18 +43,7 @@ def _page_has_text(page: Any) -> bool:
 
 
 def _render(data: bytes, index: int, dpi: float, password: str) -> bytes:
-    try:
-        pdf = pypdfium2.PdfDocument(data, password=password or None)
-    except Exception as exc:
-        raise CorruptFileError(f"Cannot render PDF: {exc}") from exc
-    try:
-        page = pdf[index]
-        try:
-            image = page.render(scale=dpi / 72.0).to_pil()
-        finally:
-            page.close()
-    finally:
-        pdf.close()
+    (image,) = render_pages(data, [index], scale=dpi / 72.0, password=password)
     buf = io.BytesIO()
     image.save(buf, format="PNG", dpi=(dpi, dpi))
     return buf.getvalue()

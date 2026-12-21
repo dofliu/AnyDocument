@@ -444,3 +444,33 @@ def test_openapi_documents_viewing_endpoints(client: TestClient) -> None:
     assert text == {"doc_id", "offset", "limit", "format"}
     components = set(schema["components"]["schemas"])
     assert {"DocumentDetails", "PartList", "TextResponse", "RenderList"} <= components
+
+
+def test_concurrent_renders_succeed(client: TestClient) -> None:
+    """Parallel /render requests (viewer pages + thumbnails) must not crash PDFium (T202)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from reportlab.pdfgen import canvas
+
+    buf = io.BytesIO()
+    pdf = canvas.Canvas(buf)
+    for page in range(4):
+        for line in range(30):
+            pdf.drawString(40, 800 - line * 24, f"Page {page + 1} line {line + 1}")
+        pdf.showPage()
+    pdf.save()
+    doc_id = _upload(client, "pages.pdf", buf.getvalue())["id"]
+    requests = [(page, size) for _ in range(3) for page in range(4) for size in (160, 512)]
+
+    def render(item: tuple[int, int]) -> tuple[int, bytes]:
+        reply = client.get(f"/docs/{doc_id}/render/{item[0]}", params={"size": item[1]})
+        return reply.status_code, reply.content
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(render, requests))
+    assert [code for code, _ in results] == [200] * len(requests)
+    by_request: dict[tuple[int, int], set[bytes]] = {}
+    for item, (_, content) in zip(requests, results, strict=True):
+        by_request.setdefault(item, set()).add(content)
+    assert all(len(contents) == 1 for contents in by_request.values())
+    assert client.get("/health").status_code == 200
