@@ -78,25 +78,41 @@ class Part:
     index: int
     name: str | None = None
     size: tuple[float, float] | None = None
+    rotation: int | None = None
+    box: tuple[float, float, float, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-compatible dict."""
-        return {
+        """Return a JSON-compatible dict.
+
+        ``rotation`` (degrees clockwise) and ``box`` (the visible region
+        ``x0, y0, x1, y1`` in unrotated user space) are only present when set,
+        which PDF pages do so that screen positions can be mapped to points.
+        """
+        out: dict[str, Any] = {
             "kind": self.kind,
             "index": self.index,
             "name": self.name,
             "size": list(self.size) if self.size else None,
         }
+        if self.rotation is not None:
+            out["rotation"] = self.rotation
+        if self.box is not None:
+            out["box"] = list(self.box)
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Part:
         """Rebuild a ``Part`` from :meth:`to_dict` output."""
         size = data.get("size")
+        rotation = data.get("rotation")
+        box = data.get("box")
         return cls(
             kind=data["kind"],
             index=data["index"],
             name=data.get("name"),
             size=(float(size[0]), float(size[1])) if size else None,
+            rotation=int(rotation) if rotation is not None else None,
+            box=(float(box[0]), float(box[1]), float(box[2]), float(box[3])) if box else None,
         )
 
 

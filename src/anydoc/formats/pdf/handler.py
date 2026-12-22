@@ -412,11 +412,31 @@ class PdfDocument:
         )
 
     def parts(self) -> list[Part]:
-        """Return one part per page with its size in points."""
-        return [
-            Part(kind="page", index=p.index, name=f"Page {p.index + 1}", size=(p.width, p.height))
-            for p in self.pages()
-        ]
+        """Return one part per page with its size, rotation and visible box in points.
+
+        ``box`` is the CropBox (the region a renderer shows) in unrotated user
+        space, so a position on a rendered page maps back to PDF coordinates.
+        """
+        out: list[Part] = []
+        for p in self.pages():
+            crop = self._reader.pages[p.index].cropbox
+            box = (
+                round(float(crop.left), 3),
+                round(float(crop.bottom), 3),
+                round(float(crop.right), 3),
+                round(float(crop.top), 3),
+            )
+            out.append(
+                Part(
+                    kind="page",
+                    index=p.index,
+                    name=f"Page {p.index + 1}",
+                    size=(p.width, p.height),
+                    rotation=p.rotation,
+                    box=box,
+                )
+            )
+        return out
 
     def text(self) -> str:
         """Return the text of all pages separated by blank lines."""

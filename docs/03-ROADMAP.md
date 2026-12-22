@@ -170,9 +170,9 @@
 
 - [x] **T110 前端骨架**：Vite + TypeScript，檔案上傳、檔案清單、格式路由；Playwright 設定。相依：T100（`web/`：Vanilla TS + Vite 8、TypeScript 7；hash 路由 `#/`、`#/docs/<id>`、`#/docs/<id>/<view>`，未指定檢視時依格式導向 8 種檢視（pdf/spreadsheet/document/presentation/cad/image/text/viewer，尚未實作者顯示佔位與對應工作編號）；API 基底 `<meta name="anydoc-api-base">` → `VITE_ANYDOC_API_BASE` → `/api`（dev/preview 代理到 `ANYDOC_API_URL`）；API 金鑰存 sessionStorage 以 `X-API-Key` 送出；Vitest 單元測試＋Playwright E2E（同時啟動 `anydoc serve` 與 Vite），`tests/e2e/test_web.py` 由 pytest 執行，缺 npm 或 `node_modules` 時 skip）
 - [x] **T111 通用檢視器**：分頁渲染影像、縮放、頁面縮圖列、文字搜尋。相依：T110, T101（`web/src/views/viewer.ts`＋純邏輯 `web/src/viewer-model.ts`；`viewer`/`image`/`text` 三種檢視共用，純文字檢視預設開啟文字窗格；影像以 `fetch` 取 Blob（帶 `X-API-Key`）經 object URL 顯示，最近 12 張快取、離開時釋放，相同請求去重；縮放 25%–400%（9 級、`+`/`-` 鍵、符合寬度、100%），100% = 最長邊 800 CSS px，請求解析度依 devicePixelRatio（上限 3）以 256px 級距取整、上限 4096，小於請求尺寸的原圖維持原尺寸；縮圖 160px、IntersectionObserver 延遲載入、單頁時隱藏；方向鍵/PageUp/PageDown/Home/End 換頁；搜尋載入 `/text` 前 2,000,000 字，不分大小寫、查詢中的空白可跨行、最多標示 1000 筆；渲染失敗（如缺 LibreOffice 501）時顯示錯誤並改開文字窗格；限制：搜尋結果無法對應頁碼（見 T119）、頁碼不寫入網址）
-- [~] **T112 PDF 編輯介面**：頁面拖曳排序、旋轉、刪除、合併、註解。相依：T111, T103（工作量過大，由 T112a 執行時拆為 T112a–T112b）
+- [x] **T112 PDF 編輯介面**：頁面拖曳排序、旋轉、刪除、合併、註解。相依：T111, T103（工作量過大，由 T112a 執行時拆為 T112a–T112b）
   - [x] **T112a 頁面操作與復原**：頁面格線（縮圖逐一渲染）、點選/Ctrl/Shift 多選、拖曳排序、前移/後移、左右旋轉、刪除（不可刪除全部頁面）、復原/重做（伺服器版本歷史）與鍵盤快捷鍵。相依：T111, T103a（`web/src/views/pdf-editor.ts`＋純邏輯 `web/src/pdf-editor-model.ts`；每個動作即一次 `POST /edit`（`reorder_pages`/`rotate_pages`/`delete_pages`），完成後重新讀取 `/render` 與 `/history`；拖曳以 HTML5 DnD，游標在縮圖左/右半決定放在前/後；快捷鍵 Ctrl+Z/Ctrl+Y/Ctrl+Shift+Z、Ctrl+A、Esc、Delete、Alt+←/→、←/→（Shift 範圍）；復原/重做按鈕提示下一步的操作名稱；縮圖渲染一次只送一個請求（見 T202））
-  - [ ] **T112b 合併與註解**：合併其他 PDF 工作階段（從文件清單選擇或上傳後附加，`merge`）、插入空白頁，以及在頁面上點選/框選位置新增螢光標記、文字註解、矩形與印章（`add_highlight`/`add_text_annotation`/`add_rectangle`/`add_stamp`，畫面座標換算 PDF 點座標）、移除註解。相依：T112a
+  - [x] **T112b 合併與註解**：合併其他 PDF 工作階段（從文件清單選擇或上傳後附加，`merge`）、插入空白頁，以及在頁面上點選/框選位置新增螢光標記、文字註解、矩形與印章（`add_highlight`/`add_text_annotation`/`add_rectangle`/`add_stamp`，畫面座標換算 PDF 點座標）、移除註解。相依：T112a（工具列新增「＋ 空白頁」「合併…」「註解…」「移除註解」；合併面板列出其他 PDF 工作階段（勾選順序即附加順序），可直接上傳 PDF 後自動勾選，非 PDF 會提示；空白頁插在第一個選取頁之前、未選取時加在最後；選取單頁按「註解…」或雙擊縮圖開啟 900px 放大頁面，工具：螢光標記、文字（點一下＝便利貼、拖曳＝文字方塊）、矩形、印章（APPROVED/DRAFT/CONFIDENTIAL/REVIEWED/REJECTED），可選顏色，點一下時使用工具的預設框大小；`/parts` 的 PDF 頁面新增 `rotation` 與 `box`（CropBox，未旋轉使用者空間），前端依此把畫面座標換算為 PDF 點座標，0/90/180/270° 皆以 PDFium 實際渲染驗證；移除註解作用於選取的頁面）
 - [ ] **T113 試算表介面**：格線、儲存格編輯、公式列、工作表分頁。相依：T110, T103
 - [ ] **T114 文書編輯介面**：段落/格式編輯、尋找取代。相依：T110, T103
 - [ ] **T115 簡報介面**：投影片列、投影片編輯、放映模式。相依：T110, T103
@@ -180,6 +180,7 @@
 - [ ] **T117 轉換介面**：選擇目標格式、批次轉換下載 ZIP。相依：T110, T102
 - [ ] **T118 前端 CI 與覆蓋率**：Vitest 覆蓋率（`@vitest/coverage-v8`，門檻 ≥ 85%）、前端 lint/格式檢查（MIT 授權工具），並納入測試報告產生腳本的摘要。相依：T110（由 T110 執行時新增）
 - [ ] **T119 頁面定位文字搜尋**：伺服器新增 `GET /docs/{id}/search?q=`（或 `/text?part=`），回傳每筆結果所在的頁/投影片/工作表與前後文（PDF 逐頁文字、Office 經 PDF 轉檔、其他格式視為單一部件），檢視器搜尋結果可跳到對應頁並在縮圖標示命中頁。相依：T111（由 T111 執行時新增）
+- [ ] **T120 註解清單與逐一刪除**：伺服器新增列出註解（`GET /docs/{id}/annotations`，沿用 `list_annotations`）與依頁/索引刪除單一註解的編輯操作；PDF 編輯器註解面板在放大頁面上標示既有註解、點選後可刪除或修改文字；`remove_annotations` 後清除不再被參照的註解物件以免檔案殘留。相依：T112b（由 T112b 執行時新增）
 
 ## Phase 6 — 進階與交付
 

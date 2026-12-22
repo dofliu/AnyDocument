@@ -158,3 +158,165 @@ export function selectionLabel(selected: number, count: number): string {
   if (selected === 0) return `共 ${count} 頁`;
   return `已選取 ${selected} 頁（共 ${count} 頁）`;
 }
+
+// --- T112b: blank pages, merging and annotations ---------------------------------
+
+/** `insert_blank_page` before the first selected page, or at the end when nothing is selected. */
+export function insertBlankOperation(pages: readonly number[], count: number): EditOperation {
+  const first = sortedUnique(pages.filter((page) => page >= 0 && page < count))[0];
+  return { op: "insert_blank_page", params: { index: first ?? Math.max(0, count) } };
+}
+
+/** `merge` appending the PDF sessions `ids` (in order), or null when none is chosen. */
+export function mergeOperation(ids: readonly string[]): EditOperation | null {
+  const documents = [...new Set(ids.filter((id) => id.length > 0))];
+  if (documents.length === 0) return null;
+  return { op: "merge", params: { documents } };
+}
+
+/** `remove_annotations` of `pages` (all pages when none is given). */
+export function removeAnnotationsOperation(pages: readonly number[]): EditOperation {
+  const selected = sortedUnique(pages);
+  return { op: "remove_annotations", params: selected.length > 0 ? { pages: selected } : {} };
+}
+
+/** Geometry of a PDF page: the visible box in unrotated points and its clockwise rotation. */
+export interface PageGeometry {
+  box: readonly [number, number, number, number];
+  rotation: number;
+}
+
+/** A PDF rectangle `[x0, y0, x1, y1]` in points (origin bottom-left, x0 ≤ x1, y0 ≤ y1). */
+export type PdfRect = [number, number, number, number];
+
+/** A rectangle on the rendered page, as fractions (0–1) of its width and height from the top-left. */
+export interface ViewRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+const round2 = (value: number): number => Math.round(value * 100) / 100;
+const clamp01 = (value: number): number => Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
+
+/** Normalised rotation: 0, 90, 180 or 270. */
+export function normalizeRotation(rotation: number): 0 | 90 | 180 | 270 {
+  const quarter = (((Math.round(rotation / 90) % 4) + 4) % 4) as 0 | 1 | 2 | 3;
+  return ([0, 90, 180, 270] as const)[quarter];
+}
+
+/**
+ * Map a point on the rendered (rotated) page — `u`, `v` as fractions of its width
+ * and height measured from the top-left — to PDF user-space points.
+ */
+export function toPdfPoint(u: number, v: number, geometry: PageGeometry): [number, number] {
+  const [x0, y0, x1, y1] = geometry.box;
+  const width = x1 - x0;
+  const height = y1 - y0;
+  const a = clamp01(u);
+  const b = clamp01(v);
+  switch (normalizeRotation(geometry.rotation)) {
+    case 90:
+      return [round2(x0 + b * width), round2(y0 + a * height)];
+    case 180:
+      return [round2(x1 - a * width), round2(y0 + b * height)];
+    case 270:
+      return [round2(x1 - b * width), round2(y1 - a * height)];
+    default:
+      return [round2(x0 + a * width), round2(y1 - b * height)];
+  }
+}
+
+/** Map a rectangle on the rendered page to a normalised PDF rectangle. */
+export function toPdfRect(rect: ViewRect, geometry: PageGeometry): PdfRect {
+  const [ax, ay] = toPdfPoint(rect.left, rect.top, geometry);
+  const [bx, by] = toPdfPoint(rect.right, rect.bottom, geometry);
+  return [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
+}
+
+/** The rectangle spanned by a drag from `start` to `end` (fractions, clamped to the page). */
+export function dragRect(start: { x: number; y: number }, end: { x: number; y: number }): ViewRect {
+  const x0 = clamp01(start.x);
+  const y0 = clamp01(start.y);
+  const x1 = clamp01(end.x);
+  const y1 = clamp01(end.y);
+  return { left: Math.min(x0, x1), top: Math.min(y0, y1), right: Math.max(x0, x1), bottom: Math.max(y0, y1) };
+}
+
+/** Annotation tools of the page annotator. */
+export type AnnotationTool = "highlight" | "text" | "rectangle" | "stamp";
+
+/** Labels of {@link AnnotationTool}. */
+export const ANNOTATION_TOOLS: readonly { tool: AnnotationTool; label: string; color: string }[] = [
+  { tool: "highlight", label: "螢光標記", color: "#ffff00" },
+  { tool: "text", label: "文字註解", color: "#000000" },
+  { tool: "rectangle", label: "矩形", color: "#ff0000" },
+  { tool: "stamp", label: "印章", color: "#cc0000" },
+];
+
+/** Stamp labels (ASCII, so every PDF viewer can draw them). */
+export const STAMP_LABELS: readonly string[] = ["APPROVED", "DRAFT", "CONFIDENTIAL", "REVIEWED", "REJECTED"];
+
+/** Smallest drag (fraction of the page side) treated as a box rather than a click. */
+export const MIN_DRAG = 0.01;
+
+/** Whether a drag is too small to be a box (a click). */
+export function isClick(rect: ViewRect): boolean {
+  return rect.right - rect.left < MIN_DRAG && rect.bottom - rect.top < MIN_DRAG;
+}
+
+/** Options of {@link annotationOperation}. */
+export interface AnnotationInput {
+  tool: AnnotationTool;
+  page: number;
+  rect: ViewRect;
+  geometry: PageGeometry;
+  /** `#rrggbb` colour. */
+  color: string;
+  /** Note text (text tool) or stamp label (stamp tool). */
+  text?: string;
+}
+
+/** Default box (fractions of the page) placed at a click for tools that need an area. */
+const CLICK_BOX: Readonly<Record<AnnotationTool, { w: number; h: number }>> = {
+  highlight: { w: 0.25, h: 0.03 },
+  text: { w: 0, h: 0 },
+  rectangle: { w: 0.2, h: 0.12 },
+  stamp: { w: 0.3, h: 0.08 },
+};
+
+/** Grow a click into the default box of `tool`, keeping it on the page. */
+export function boxAt(rect: ViewRect, tool: AnnotationTool): ViewRect {
+  if (!isClick(rect)) return rect;
+  const { w, h } = CLICK_BOX[tool];
+  const left = Math.min(rect.left, 1 - w);
+  const top = Math.min(rect.top, 1 - h);
+  return { left, top, right: left + w, bottom: top + h };
+}
+
+/**
+ * The edit operation adding an annotation drawn with `tool`, or null when it is
+ * incomplete (a text note without text).
+ *
+ * A click with the text tool adds a sticky note at that point; a dragged box adds
+ * a visible free-text box. Other tools use the dragged box, or a default box at a click.
+ */
+export function annotationOperation(input: AnnotationInput): EditOperation | null {
+  const color = input.color.replace(/^#/, "").toUpperCase();
+  const { page, geometry, tool } = input;
+  if (tool === "text") {
+    const text = (input.text ?? "").trim();
+    if (!text) return null;
+    if (isClick(input.rect)) {
+      const point = toPdfPoint(input.rect.left, input.rect.top, geometry);
+      return { op: "add_text_annotation", params: { page, text, point, color } };
+    }
+    return { op: "add_text_annotation", params: { page, text, rect: toPdfRect(input.rect, geometry), color } };
+  }
+  const rect = toPdfRect(boxAt(input.rect, tool), geometry);
+  if (tool === "highlight") return { op: "add_highlight", params: { page, rects: [rect], color } };
+  if (tool === "rectangle") return { op: "add_rectangle", params: { page, rect, color } };
+  const label = (input.text ?? "").trim() || STAMP_LABELS[0]!;
+  return { op: "add_stamp", params: { page, label, rect, color } };
+}

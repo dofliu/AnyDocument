@@ -82,3 +82,15 @@ def test_document_protocol_is_structural() -> None:
     doc = _Dummy()
     assert isinstance(doc, Document)
     assert not isinstance(object(), Document)
+
+
+def test_part_geometry_roundtrip() -> None:
+    part = Part(kind="page", index=2, size=(400.0, 300.0), rotation=90, box=(10, 20, 310, 420))
+    data = part.to_dict()
+    assert data["rotation"] == 90
+    assert data["box"] == [10, 20, 310, 420]
+    assert Part.from_dict(json.loads(json.dumps(data))) == part
+
+
+def test_part_without_geometry_omits_keys() -> None:
+    assert set(Part(kind="sheet", index=0).to_dict()) == {"kind", "index", "name", "size"}

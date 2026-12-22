@@ -71,6 +71,26 @@ export interface DocumentDetails {
   render_url: string;
 }
 
+/** One structural part of `GET /docs/{id}/parts` (PDF pages also carry rotation and box). */
+export interface PartInfo {
+  kind: string;
+  index: number;
+  name: string | null;
+  size: [number, number] | null;
+  /** PDF pages: display rotation in degrees clockwise. */
+  rotation?: number | null;
+  /** PDF pages: the visible region `[x0, y0, x1, y1]` in unrotated points. */
+  box?: [number, number, number, number] | null;
+}
+
+/** `GET /docs/{id}/parts` response. */
+export interface PartList {
+  id: string;
+  format: string;
+  count: number;
+  parts: PartInfo[];
+}
+
 /** The renderable units of a document (`GET /docs/{id}/render`). */
 export interface RenderList {
   id: string;
@@ -266,6 +286,11 @@ export class ApiClient {
   /** `GET /docs/{id}/render` — unit kind and count of the renderable units. */
   renderList(id: string): Promise<RenderList> {
     return this.request<RenderList>("GET", `/docs/${encodeURIComponent(id)}/render`);
+  }
+
+  /** `GET /docs/{id}/parts` — pages, sheets, slides, ... with their size (PDF: rotation and box). */
+  parts(id: string): Promise<PartList> {
+    return this.request<PartList>("GET", `/docs/${encodeURIComponent(id)}/parts`);
   }
 
   /** `GET /docs/{id}/text` — the document text, optionally a character window. */

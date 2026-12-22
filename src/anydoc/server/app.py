@@ -241,6 +241,13 @@ class PartInfo(BaseModel):
     size: list[float] | None = Field(
         default=None, description="Width and height in the part's native unit."
     )
+    rotation: int | None = Field(
+        default=None, description="PDF pages: display rotation in degrees clockwise."
+    )
+    box: list[float] | None = Field(
+        default=None,
+        description="PDF pages: the visible region (x0, y0, x1, y1) in unrotated points.",
+    )
 
 
 class PartList(BaseModel):
@@ -892,6 +899,8 @@ def create_app(
     @app.get(
         "/docs/{doc_id}/parts",
         response_model=PartList,
+        # PDF-only fields (rotation, box) are left out for other formats.
+        response_model_exclude_unset=True,
         tags=["viewing"],
         responses=_errors(404, 415, 422),
     )

@@ -126,6 +126,25 @@ def test_parts(sample: Sample) -> None:
         ("page", 1, "Page 2"),
     ]
     assert parts[0].size == pytest.approx((595.28, 841.89), abs=0.01)
+    assert parts[0].rotation == 0
+    assert parts[0].box == pytest.approx((0, 0, 595.28, 841.89), abs=0.01)
+
+
+def test_parts_report_rotation_and_crop_box(tmp_path: Path) -> None:
+    from pypdf.generic import RectangleObject
+
+    writer = PdfWriter()
+    writer.add_blank_page(300, 400)
+    writer.add_blank_page(300, 400)
+    writer.pages[0].mediabox = RectangleObject([10, 20, 310, 420])
+    writer.pages[0].cropbox = RectangleObject([15, 25, 305, 415])
+    writer.pages[0].rotate(90)
+    path = tmp_path / "rotated.pdf"
+    with path.open("wb") as fh:
+        writer.write(fh)
+    first, second = PdfHandler().open(path).parts()
+    assert (first.rotation, first.box, first.size) == (90, (15, 25, 305, 415), (400, 300))
+    assert (second.rotation, second.box) == (0, (0, 0, 300, 400))
 
 
 def test_text_chinese_and_english(sample: Sample) -> None:

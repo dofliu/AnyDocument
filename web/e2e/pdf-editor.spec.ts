@@ -78,3 +78,83 @@ test("reorders, rotates and deletes PDF pages with undo and redo", async ({ page
     "reorder_pages",
   ]);
 });
+
+test("inserts blank pages, merges another PDF and annotates pages", async ({ page }) => {
+  const id = await upload(page, ["Page A", "Page B"]);
+  const other = await upload(page, ["Page C"]);
+  await page.goto(`/#/docs/${id}/pdf`);
+  const editor = page.getByTestId("pdf-editor");
+  await expect(editor).toHaveAttribute("data-count", "2");
+
+  // Merge the other session from the list.
+  await page.getByTestId("pdf-merge").click();
+  await page.getByTestId(`pdf-merge-option-${other}`).check();
+  await page.getByTestId("pdf-merge-apply").click();
+  await expect(editor).toHaveAttribute("data-count", "3");
+  await expect(editor).toHaveAttribute("aria-busy", "false");
+  expect(await pageTexts(page, id)).toEqual(["Page A", "Page B", "Page C"]);
+
+  // Insert a blank page before page B.
+  await page.getByTestId("pdf-page-1").click();
+  await page.getByTestId("pdf-insert-blank").click();
+  await expect(editor).toHaveAttribute("data-count", "4");
+  await expect(editor).toHaveAttribute("aria-busy", "false");
+  expect(await pageTexts(page, id)).toEqual(["Page A", "Page B", "Page C"]);
+
+  // Rotate page A, then draw a rectangle in the top-left quarter of its rendered image.
+  await page.getByTestId("pdf-page-0").click();
+  await page.getByTestId("pdf-rotate-right").click();
+  await expect(editor).toHaveAttribute("data-version", "3");
+  await expect(editor).toHaveAttribute("aria-busy", "false");
+  await page.getByTestId("pdf-page-0").dblclick();
+  const panel = page.getByTestId("pdf-annot-panel");
+  await expect(panel).toHaveAttribute("data-loaded", "true");
+  await page.getByTestId("pdf-annot-tool-rectangle").click();
+  const image = page.getByTestId("pdf-annot-image");
+  const box = (await image.boundingBox())!;
+  await page.mouse.move(box.x + box.width * 0.1, box.y + box.height * 0.1);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.3, box.y + box.height * 0.2, { steps: 4 });
+  await page.mouse.up();
+  await expect(editor).toHaveAttribute("data-version", "4");
+  await expect(editor).toHaveAttribute("aria-busy", "false");
+
+  // A sticky note with Chinese text at a click.
+  await page.getByTestId("pdf-annot-tool-text").click();
+  await page.getByTestId("pdf-annot-text").fill("請確認");
+  await expect(panel).toHaveAttribute("data-loaded", "true");
+  await image.click({ position: { x: box.width * 0.5, y: box.height * 0.5 } });
+  await expect(editor).toHaveAttribute("data-version", "5");
+  await expect(editor).toHaveAttribute("aria-busy", "false");
+
+  // The 400×400 pt page is rotated 90°: the image's top-left maps to the box's bottom-left.
+  const pdf = (await (await page.request.get(`/api/docs/${id}/download`)).body()).toString("latin1");
+  const rect = /\/Subtype \/Square[\s\S]*?\/Rect \[ ([\d.\s-]+) \]/.exec(pdf) ?? /\/Rect \[ ([\d.\s-]+) \][\s\S]*?\/Subtype \/Square/.exec(pdf);
+  expect(rect).not.toBeNull();
+  const [x0, y0, x1, y1] = rect![1]!.trim().split(/\s+/).map(Number);
+  expect(x0).toBeCloseTo(40, -1);
+  expect(y0).toBeCloseTo(40, -1);
+  expect(x1).toBeCloseTo(80, -1);
+  expect(y1).toBeCloseTo(120, -1);
+  expect(pdf).toMatch(/\/Subtype \/Text/);
+
+  // Remove the annotations of page A, then undo it.
+  await page.getByTestId("pdf-annot-close").click();
+  await page.getByTestId("pdf-remove-annotations").click();
+  await expect(editor).toHaveAttribute("data-version", "6");
+  const cleaned = (await (await page.request.get(`/api/docs/${id}/download`)).body()).toString("latin1");
+  // The page's annotation array is emptied (the unreferenced objects may remain in the file).
+  expect(cleaned).toMatch(/\/Annots \[ \]/);
+  expect(cleaned).not.toMatch(/\/Annots \[ \d+ 0 R/);
+  const history = (await (await page.request.get(`/api/docs/${id}/history`)).json()) as {
+    undo: { operations: string[] }[];
+  };
+  expect(history.undo.map((v) => v.operations[0])).toEqual([
+    "merge",
+    "insert_blank_page",
+    "rotate_pages",
+    "add_rectangle",
+    "add_text_annotation",
+    "remove_annotations",
+  ]);
+});

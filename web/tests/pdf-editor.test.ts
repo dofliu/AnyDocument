@@ -23,6 +23,9 @@ class FakeServer {
   failRenderList = false;
   failPart: number | null = null;
   gate: Promise<void> | null = null;
+  annotations: { page: number; op: string; params: Record<string, unknown> }[] = [];
+  others: { id: string; filename: string; format: string; labels: string[] }[] = [];
+  failParts = false;
   inflight = 0;
   maxInflight = 0;
 
@@ -59,6 +62,18 @@ class FakeServer {
     } else if (op.op === "delete_pages") {
       const drop = new Set(op.params.pages as number[]);
       this.pages = this.pages.filter((_, i) => !drop.has(i));
+    } else if (op.op === "insert_blank_page") {
+      this.pages.splice(op.params.index as number, 0, { label: "BLANK", rotation: 0 });
+    } else if (op.op === "merge") {
+      for (const id of op.params.documents as string[]) {
+        const other = this.others.find((o) => o.id === id)!;
+        this.pages.push(...other.labels.map((label) => ({ label, rotation: 0 })));
+      }
+    } else if (op.op.startsWith("add_")) {
+      this.annotations.push({ page: op.params.page as number, op: op.op, params: op.params });
+    } else if (op.op === "remove_annotations") {
+      const pages = op.params.pages as number[] | undefined;
+      this.annotations = this.annotations.filter((a) => pages !== undefined && !pages.includes(a.page));
     } else throw new Error(`unknown op ${op.op}`);
   }
 
@@ -80,6 +95,28 @@ class FakeServer {
         macros_removed: [],
         macros: [],
         download_url: "/docs/d1/download",
+      });
+    }
+    if (url.endsWith("/api/docs") && method === "GET") {
+      return json([
+        { id: "d1", filename: "報告.pdf", format: "pdf" },
+        ...this.others.map(({ id, filename, format }) => ({ id, filename, format })),
+      ]);
+    }
+    if (url.endsWith("/docs/d1/parts")) {
+      if (this.failParts) return json({ error: { code: "corrupt_file", message: "broken parts" } }, 422);
+      return json({
+        id: "d1",
+        format: "pdf",
+        count: this.pages.length,
+        parts: this.pages.map((p, index) => ({
+          kind: "page",
+          index,
+          name: `Page ${index + 1}`,
+          size: [400, 200],
+          rotation: p.rotation,
+          box: [0, 0, 400, 200],
+        })),
       });
     }
     if (url.endsWith("/docs/d1/render")) {
@@ -434,5 +471,303 @@ describe("PDF page editor", () => {
     await vi.waitFor(() => expect(root.querySelectorAll('.page-tile[data-loaded="true"]')).toHaveLength(2));
     window.location.hash = "#/";
     await vi.waitFor(() => expect(revoked).toHaveLength(4));
+  });
+});
+
+/** An XMLHttpRequest stand-in answering uploads with `FakeUpload.reply`. */
+class FakeUpload {
+  static reply: (file: File) => { status: number; body: unknown } = () => ({ status: 500, body: {} });
+  status = 0;
+  statusText = "";
+  responseText = "";
+  private listeners: Record<string, (() => void)[]> = {};
+  upload = { addEventListener: () => undefined };
+  open(): void {}
+  setRequestHeader(): void {}
+  addEventListener(name: string, fn: () => void): void {
+    (this.listeners[name] ??= []).push(fn);
+  }
+  send(form: FormData): void {
+    const file = form.get("file") as File;
+    const { status, body } = FakeUpload.reply(file);
+    setTimeout(() => {
+      this.status = status;
+      this.responseText = JSON.stringify(body);
+      for (const fn of this.listeners.load ?? []) fn();
+    }, 1);
+  }
+}
+
+const notice = (): string => root.querySelector(".notice")?.textContent ?? "";
+const panel = (): HTMLElement => tid("pdf-annot-panel")!;
+
+/** Make the annotator image a 400×200 box at (100, 50) so mouse positions map to fractions. */
+function layoutImage(): void {
+  tid("pdf-annot-image")!.getBoundingClientRect = () =>
+    ({ left: 100, top: 50, width: 400, height: 200, right: 500, bottom: 250, x: 100, y: 50 }) as DOMRect;
+}
+
+/** Drag on the annotator image from (x0, y0) to (x1, y1) in image pixels. */
+function draw(x0: number, y0: number, x1 = x0, y1 = y0): void {
+  const at = (x: number, y: number): MouseEventInit => ({ bubbles: true, cancelable: true, clientX: 100 + x, clientY: 50 + y, button: 0 });
+  tid("pdf-annot-stage")!.dispatchEvent(new MouseEvent("mousedown", at(x0, y0)));
+  window.dispatchEvent(new MouseEvent("mousemove", at((x0 + x1) / 2, (y0 + y1) / 2)));
+  window.dispatchEvent(new MouseEvent("mouseup", at(x1, y1)));
+}
+
+async function openAnnotator(page: number): Promise<void> {
+  clickTile(page);
+  btn("pdf-annotate").click();
+  await vi.waitFor(() => expect(panel().dataset.loaded).toBe("true"));
+  layoutImage();
+}
+
+describe("PDF editor: blank pages, merging and annotations", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("inserts a blank page before the selection or at the end", async () => {
+    await mount(2);
+    expect(btn("pdf-insert-blank").disabled).toBe(false);
+    btn("pdf-insert-blank").click();
+    await vi.waitFor(() => expect(editor().dataset.count).toBe("3"));
+    await idle();
+    expect(server.order()).toBe("P1 P2 BLANK");
+    expect(editor().dataset.selected).toBe("2");
+    clickTile(1);
+    btn("pdf-insert-blank").click();
+    await vi.waitFor(() => expect(editor().dataset.count).toBe("4"));
+    await idle();
+    expect(server.order()).toBe("P1 BLANK P2 BLANK");
+    expect(server.edits.at(-1)).toEqual([{ op: "insert_blank_page", params: { index: 1 } }]);
+    expect(btn("pdf-undo").title).toBe("復原：插入空白頁");
+  });
+
+  it("merges other PDF sessions chosen from the list", async () => {
+    await mount(1);
+    server.others = [
+      { id: "d2", filename: "附件.pdf", format: "pdf", labels: ["Q1", "Q2"] },
+      { id: "d3", filename: "表格.xlsx", format: "xlsx", labels: [] },
+      { id: "d4", filename: "封底.pdf", format: "pdf", labels: ["R1"] },
+    ];
+    expect(tid("pdf-merge-panel")!.hidden).toBe(true);
+    btn("pdf-merge").click();
+    await vi.waitFor(() => expect(tid("pdf-merge-option-d2")).not.toBeNull());
+    expect(tid("pdf-merge-panel")!.hidden).toBe(false);
+    expect(tid("pdf-merge-option-d1")).toBeNull();
+    expect(tid("pdf-merge-option-d3")).toBeNull();
+    expect(tid("pdf-merge-list")!.textContent).toContain("附件.pdf");
+    expect(btn("pdf-merge-apply").disabled).toBe(true);
+    for (const id of ["d4", "d2"]) {
+      const box = tid<HTMLInputElement>(`pdf-merge-option-${id}`)!;
+      box.checked = true;
+      box.dispatchEvent(new Event("change"));
+    }
+    expect(btn("pdf-merge-apply").disabled).toBe(false);
+    btn("pdf-merge-apply").click();
+    await vi.waitFor(() => expect(editor().dataset.count).toBe("4"));
+    await idle();
+    expect(server.edits.at(-1)).toEqual([{ op: "merge", params: { documents: ["d2", "d4"] } }]);
+    expect(server.order()).toBe("P1 Q1 Q2 R1");
+    expect(tid("pdf-merge-panel")!.hidden).toBe(true);
+    expect(notice()).toBe("已合併 2 份文件");
+  });
+
+  it("uploads PDFs to merge and rejects other files", async () => {
+    await mount(1);
+    vi.stubGlobal("XMLHttpRequest", FakeUpload);
+    FakeUpload.reply = (file) => {
+      if (file.name === "壞.pdf") return { status: 422, body: { error: { code: "corrupt_file", message: "bad pdf" } } };
+      if (file.name.endsWith(".pdf")) {
+        server.others.push({ id: "u1", filename: file.name, format: "pdf", labels: ["U1"] });
+        return { status: 201, body: { id: "u1", filename: file.name, format: "pdf" } };
+      }
+      return { status: 201, body: { id: "u2", filename: file.name, format: "txt" } };
+    };
+    btn("pdf-merge").click();
+    await vi.waitFor(() => expect(tid("pdf-merge-panel")!.textContent).toContain("沒有其他 PDF 文件"));
+    const input = tid<HTMLInputElement>("pdf-merge-file")!;
+    const upload = async (file: File) => {
+      Object.defineProperty(input, "files", { value: [file], configurable: true });
+      input.dispatchEvent(new Event("change"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    };
+    await upload(new File(["x"], "說明.txt"));
+    expect(notice()).toBe("「說明.txt」不是 PDF，無法合併");
+    await upload(new File(["x"], "壞.pdf"));
+    expect(notice()).toContain("上傳失敗：bad pdf");
+    await upload(new File(["%PDF"], "新增.pdf"));
+    await vi.waitFor(() => expect(tid<HTMLInputElement>("pdf-merge-option-u1")?.checked).toBe(true));
+    // Uploading the same session again keeps a single entry.
+    await upload(new File(["%PDF"], "新增.pdf"));
+    expect(root.querySelectorAll('[data-testid="pdf-merge-option-u1"]')).toHaveLength(1);
+    btn("pdf-merge-apply").click();
+    await vi.waitFor(() => expect(server.order()).toBe("P1 U1"));
+    await idle();
+    // The cancel button closes the panel.
+    btn("pdf-merge").click();
+    await vi.waitFor(() => expect(tid("pdf-merge-panel")!.hidden).toBe(false));
+    btn("pdf-merge-cancel").click();
+    expect(tid("pdf-merge-panel")!.hidden).toBe(true);
+  });
+
+  it("reports when the session list cannot be loaded", async () => {
+    await mount(1);
+    const original = server.handle.bind(server);
+    server.handle = async (url, init) =>
+      url.endsWith("/api/docs") ? json({ error: { code: "x", message: "list down" } }, 500) : original(url, init);
+    btn("pdf-merge").click();
+    await vi.waitFor(() => expect(tid("pdf-merge-panel")!.textContent).toContain("無法載入文件清單：list down"));
+  });
+
+  it("opens the annotator for one selected page and draws a highlight", async () => {
+    await mount(3);
+    expect(btn("pdf-annotate").disabled).toBe(true);
+    clickTile(0);
+    clickTile(1, { ctrlKey: true });
+    expect(btn("pdf-annotate").disabled).toBe(true);
+    await openAnnotator(1);
+    expect(panel().hidden).toBe(false);
+    expect(panel().dataset.page).toBe("1");
+    expect(panel().textContent).toContain("註解：第 2 頁");
+    expect(server.calls).toContain("GET /api/docs/d1/render/1?size=900");
+    expect(tid("pdf-annot-tool-highlight")!.getAttribute("aria-pressed")).toBe("true");
+    expect(tid<HTMLInputElement>("pdf-annot-color")!.value).toBe("#ffff00");
+    // Drag from (40, 20) to (200, 60) on a 400×200 image of a 400×200 pt page.
+    draw(200, 60, 40, 20);
+    await vi.waitFor(() => expect(server.annotations).toHaveLength(1));
+    await idle();
+    expect(server.edits.at(-1)).toEqual([
+      { op: "add_highlight", params: { page: 1, rects: [[40, 140, 200, 180]], color: "FFFF00" } },
+    ]);
+    expect(tid("pdf-annot-draft")!.hidden).toBe(true);
+    await vi.waitFor(() => expect(panel().dataset.loaded).toBe("true"));
+    expect(btn("pdf-undo").title).toBe("復原：加入螢光標記");
+  });
+
+  it("adds notes, free-text boxes, rectangles and stamps", async () => {
+    await mount(2);
+    await openAnnotator(0);
+    tid("pdf-annot-tool-text")!.click();
+    expect(tid("pdf-annot-text")!.hidden).toBe(false);
+    expect(tid("pdf-annot-stamp")!.hidden).toBe(true);
+    // Without text nothing is sent.
+    draw(100, 100);
+    expect(notice()).toBe("請先輸入註解文字");
+    expect(server.edits).toHaveLength(0);
+    tid<HTMLInputElement>("pdf-annot-text")!.value = "請確認";
+    draw(100, 100);
+    await vi.waitFor(() => expect(server.annotations).toHaveLength(1));
+    await idle();
+    expect(server.annotations[0]!.params).toEqual({ page: 0, text: "請確認", point: [100, 100], color: "000000" });
+    await vi.waitFor(() => expect(panel().dataset.loaded).toBe("true"));
+    layoutImage();
+    draw(0, 0, 100, 50);
+    await vi.waitFor(() => expect(server.annotations).toHaveLength(2));
+    await idle();
+    expect(server.annotations[1]!.params.rect).toEqual([0, 150, 100, 200]);
+
+    await vi.waitFor(() => expect(panel().dataset.loaded).toBe("true"));
+    layoutImage();
+    tid("pdf-annot-tool-rectangle")!.click();
+    expect(tid<HTMLInputElement>("pdf-annot-color")!.value).toBe("#ff0000");
+    draw(0, 0, 400, 200);
+    await vi.waitFor(() => expect(server.annotations).toHaveLength(3));
+    await idle();
+    expect(server.annotations[2]).toMatchObject({ op: "add_rectangle", params: { rect: [0, 0, 400, 200] } });
+
+    await vi.waitFor(() => expect(panel().dataset.loaded).toBe("true"));
+    layoutImage();
+    tid("pdf-annot-tool-stamp")!.click();
+    expect(tid("pdf-annot-stamp")!.hidden).toBe(false);
+    tid<HTMLSelectElement>("pdf-annot-stamp")!.value = "DRAFT";
+    draw(0, 0);
+    await vi.waitFor(() => expect(server.annotations).toHaveLength(4));
+    await idle();
+    expect(server.annotations[3]).toMatchObject({
+      op: "add_stamp",
+      params: { label: "DRAFT", rect: [0, 184, 120, 200], color: "CC0000" },
+    });
+  });
+
+  it("maps positions on a rotated page through its rotation", async () => {
+    await mount(1);
+    clickTile(0);
+    btn("pdf-rotate-right").click();
+    await vi.waitFor(() => expect(editor().dataset.version).toBe("1"));
+    await idle();
+    await openAnnotator(0);
+    tid("pdf-annot-tool-rectangle")!.click();
+    // Rotated 90°: the top-left of the image is the bottom-left of the page box.
+    draw(0, 0, 40, 20);
+    await vi.waitFor(() => expect(server.annotations).toHaveLength(1));
+    expect(server.annotations[0]!.params.rect).toEqual([0, 0, 40, 20]);
+  });
+
+  it("opens on double click, closes with Escape and ignores other buttons", async () => {
+    await mount(2);
+    tile(1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await vi.waitFor(() => expect(panel().dataset.loaded).toBe("true"));
+    expect(editor().dataset.selected).toBe("1");
+    layoutImage();
+    tid("pdf-annot-stage")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 2, clientX: 150, clientY: 60 }));
+    expect(tid("pdf-annot-draft")!.hidden).toBe(true);
+    // Without a layout (zero-sized image) nothing is drawn.
+    tid("pdf-annot-image")!.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 }) as DOMRect;
+    tid("pdf-annot-stage")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+    expect(tid("pdf-annot-draft")!.hidden).toBe(true);
+    panel().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(panel().hidden).toBe(true);
+    expect(revoked).toContain("blob:test/3");
+    // Double-clicking the grid background does nothing.
+    grid().dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    expect(panel().hidden).toBe(true);
+  });
+
+  it("closes the annotator when its page is deleted and opening merge closes it", async () => {
+    await mount(3);
+    await openAnnotator(2);
+    btn("pdf-delete").click();
+    await vi.waitFor(() => expect(editor().dataset.count).toBe("2"));
+    await vi.waitFor(() => expect(panel().hidden).toBe(true));
+    await idle();
+    await openAnnotator(0);
+    btn("pdf-merge").click();
+    expect(panel().hidden).toBe(true);
+    await vi.waitFor(() => expect(tid("pdf-merge-panel")!.hidden).toBe(false));
+    await openAnnotator(1);
+    expect(tid("pdf-merge-panel")!.hidden).toBe(true);
+    btn("pdf-annot-close").click();
+    expect(panel().hidden).toBe(true);
+  });
+
+  it("reports pages whose geometry cannot be loaded", async () => {
+    await mount(1);
+    server.failParts = true;
+    clickTile(0);
+    btn("pdf-annotate").click();
+    await vi.waitFor(() => expect(panel().dataset.loaded).toBe("error"));
+    expect(notice()).toContain("無法載入頁面：broken parts");
+    layoutImage();
+    draw(10, 10, 50, 50);
+    expect(server.edits).toHaveLength(0);
+  });
+
+  it("removes the annotations of the selected pages", async () => {
+    await mount(3);
+    server.annotations = [
+      { page: 0, op: "add_highlight", params: {} },
+      { page: 2, op: "add_stamp", params: {} },
+    ];
+    expect(btn("pdf-remove-annotations").disabled).toBe(true);
+    clickTile(2);
+    btn("pdf-remove-annotations").click();
+    await vi.waitFor(() => expect(editor().dataset.version).toBe("1"));
+    await idle();
+    expect(server.edits.at(-1)).toEqual([{ op: "remove_annotations", params: { pages: [2] } }]);
+    expect(server.annotations.map((a) => a.page)).toEqual([0]);
+    expect(notice()).toBe("已移除註解");
+    expect(btn("pdf-undo").title).toBe("復原：移除註解");
   });
 });

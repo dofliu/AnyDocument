@@ -110,6 +110,8 @@ def test_parts_pdf(client: TestClient, sample: Sample) -> None:
     for part in body["parts"]:
         width, height = part["size"]
         assert width > 0 and height > 0
+        assert part["rotation"] == 0
+        assert part["box"] == pytest.approx([0, 0, width, height], abs=0.01)
 
 
 def test_parts_of_other_formats(client: TestClient, sample: Sample) -> None:
