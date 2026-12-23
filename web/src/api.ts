@@ -162,6 +162,66 @@ export interface EditHistory {
   redo: VersionInfo[];
 }
 
+/** A worksheet (`GET /docs/{id}/sheets`). */
+export interface SheetInfo {
+  index: number;
+  name: string;
+  /** `visible`, `hidden` or `veryHidden`. */
+  state: string;
+  /** Used range such as `A1:E4`, or null when empty. */
+  dimensions: string | null;
+  /** Last used row / column (0 when empty). */
+  rows: number;
+  columns: number;
+  merged?: string[];
+  /** Column letter → width in characters (XLSX/XLS). */
+  column_widths?: Record<string, number>;
+  /** Row number → height in points (XLSX/XLS). */
+  row_heights?: Record<string, number>;
+  hidden_rows?: number[];
+  hidden_columns?: string[];
+  freeze_panes?: string | null;
+}
+
+/** The sheets of a spreadsheet (`GET /docs/{id}/sheets`). */
+export interface SheetList {
+  id: string;
+  format: string;
+  /** Whether the cells can be changed with `/edit` (XLSX only). */
+  editable: boolean;
+  count: number;
+  sheets: SheetInfo[];
+}
+
+/** A non-empty cell (`GET /docs/{id}/cells`). */
+export interface CellData {
+  coordinate: string;
+  row: number;
+  column: number;
+  /** Value; for formulas the (cached or calculated) result; dates as ISO 8601 text. */
+  value: string | number | boolean | null;
+  /** `string`, `number`, `boolean`, `date`, `formula` or `error`. */
+  type: string;
+  /** Formula text with the leading `=`, or null. */
+  formula: string | null;
+  number_format?: string;
+  bold?: boolean;
+  italic?: boolean;
+  /** Solid fill as ARGB hex. */
+  fill_color?: string | null;
+}
+
+/** The non-empty cells of a range (`GET /docs/{id}/cells`). */
+export interface CellList {
+  id: string;
+  format: string;
+  sheet: number;
+  name: string;
+  range: string;
+  count: number;
+  cells: CellData[];
+}
+
 /** An error reported by the API (`{"error": {"code", "message"}}`). */
 export class ApiError extends Error {
   readonly status: number;
@@ -241,8 +301,9 @@ export class ApiClient {
     return key ? { ...extra, "X-API-Key": key } : { ...extra };
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const init: RequestInit = { method, headers: this.headers({ Accept: "application/json" }) };
+    if (signal) init.signal = signal;
     if (body !== undefined) {
       init.headers = this.headers({ Accept: "application/json", "Content-Type": "application/json" });
       init.body = JSON.stringify(body);
@@ -301,6 +362,17 @@ export class ApiClient {
     const qs = query.toString();
     const suffix = qs ? `?${qs}` : "";
     return this.request<TextWindow>("GET", `/docs/${encodeURIComponent(id)}/text${suffix}`);
+  }
+
+  /** `GET /docs/{id}/sheets` — the sheets of a spreadsheet with used ranges and layout. */
+  sheets(id: string): Promise<SheetList> {
+    return this.request<SheetList>("GET", `/docs/${encodeURIComponent(id)}/sheets`);
+  }
+
+  /** `GET /docs/{id}/cells` — the non-empty cells of `range` (e.g. `A1:Z100`) on sheet `sheet`. */
+  cells(id: string, sheet: number | string, range: string, signal?: AbortSignal): Promise<CellList> {
+    const query = new URLSearchParams({ sheet: String(sheet), range });
+    return this.request<CellList>("GET", `/docs/${encodeURIComponent(id)}/cells?${query.toString()}`, undefined, signal);
   }
 
   /** `POST /docs/{id}/edit` — apply operations in order as one undoable step (all or nothing). */

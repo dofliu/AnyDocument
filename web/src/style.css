@@ -148,3 +148,28 @@ button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent);
   .doc-table tr { display: block; border-bottom: 1px solid var(--border); padding: 6px 0; }
   .doc-table td { display: block; border: 0; padding: 2px 0; }
 }
+.spreadsheet { display: flex; flex-direction: column; gap: 8px; }
+.spreadsheet[aria-busy="true"] .sheet-scroll { opacity: 0.7; }
+.formula-bar { display: flex; gap: 6px; align-items: center; }
+.name-box { width: 8em; font: inherit; padding: 3px 6px; font-variant-numeric: tabular-nums; }
+.formula-bar .fx { font-style: italic; color: var(--muted); padding: 0 4px; }
+.formula-input { flex: 1; font: inherit; padding: 3px 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.sheet-scroll { position: relative; overflow: auto; height: 60vh; border: 1px solid var(--border); border-radius: 6px; background: #fff; color: #1d2230; }
+.sheet-scroll:focus-visible { outline: 2px solid var(--accent); }
+.sheet-grid { table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: 0.85rem; user-select: none; }
+.sheet-grid th, .sheet-grid td { height: 23px; padding: 0 4px; border-right: 1px solid #e1e4ea; border-bottom: 1px solid #e1e4ea; white-space: nowrap; overflow: hidden; text-overflow: clip; box-sizing: border-box; }
+.sheet-grid thead th { position: sticky; top: 0; z-index: 2; background: #f3f5f8; color: #5b6475; font-weight: 500; text-align: center; }
+.sheet-grid th.row-head { position: sticky; left: 0; z-index: 1; background: #f3f5f8; color: #5b6475; font-weight: 500; text-align: center; font-variant-numeric: tabular-nums; }
+.sheet-grid th.corner { left: 0; z-index: 3; }
+.sheet-grid th.selected { background: #dde6f7; color: #1d2230; }
+.sheet-grid tr.spacer td { padding: 0; border: 0; height: auto; }
+.sheet-grid td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.sheet-grid td.bold { font-weight: 700; }
+.sheet-grid td.italic { font-style: italic; }
+.sheet-grid td.error-value { color: #c62828; }
+.sheet-grid td.selected { background-color: rgba(47, 111, 235, 0.12) !important; }
+.sheet-grid td.active { outline: 2px solid #2f6feb; outline-offset: -2px; }
+.cell-editor { width: 100%; height: 100%; border: 0; padding: 0; margin: 0; font: inherit; outline: none; background: #fff; }
+.sheet-tabs { display: flex; gap: 2px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 4px; }
+.sheet-tabs button { border-radius: 0 0 6px 6px; }
+.sheet-tabs button.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }

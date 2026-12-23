@@ -1,0 +1,306 @@
+/**
+ * Pure helpers of the spreadsheet view (T113a): A1 cell names, the selection and its
+ * movement, the grid extent and data blocks, the text typed into a cell turned into
+ * a value for `set_cell`, and the display text of a cell. Kept free of DOM access so
+ * they are unit-tested directly.
+ */
+
+import type { CellData, EditOperation, SheetInfo } from "./api";
+
+/** Last row of a worksheet. */
+export const MAX_ROW = 1_048_576;
+/** Last column of a worksheet (`XFD`). */
+export const MAX_COLUMN = 16_384;
+/** Most columns the grid shows (the DOM renders every column of a visible row). */
+export const MAX_GRID_COLUMNS = 256;
+/** Rows fetched by one `/cells` request. */
+export const BLOCK_ROWS = 100;
+/** Height (CSS px) of every grid row. */
+export const ROW_HEIGHT = 24;
+/** Width (CSS px) of a column without an explicit width (Excel's 8.43 characters). */
+export const DEFAULT_COLUMN_PX = 64;
+/** Narrowest and widest column (CSS px). */
+export const MIN_COLUMN_PX = 24;
+export const MAX_COLUMN_PX = 800;
+
+/** A cell position (1-based row and column). */
+export interface CellPos {
+  row: number;
+  col: number;
+}
+
+/** A rectangular block of cells (inclusive, 1-based). */
+export interface CellRange {
+  top: number;
+  left: number;
+  bottom: number;
+  right: number;
+}
+
+/** The selection: `anchor` is where it started, `focus` the active (cursor) cell. */
+export interface SheetSelection {
+  anchor: CellPos;
+  focus: CellPos;
+}
+
+/** Column letters of 1-based column `index` (1 → `A`, 27 → `AA`). */
+export function columnLetter(index: number): string {
+  let n = Math.floor(index);
+  if (n < 1) throw new RangeError(`Invalid column: ${index}`);
+  let out = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+/** 1-based index of column letters (`A` → 1); null when invalid or beyond `XFD`. */
+export function columnIndex(letters: string): number | null {
+  if (!/^[A-Za-z]{1,3}$/.test(letters)) return null;
+  let n = 0;
+  for (const ch of letters.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64);
+  return n <= MAX_COLUMN ? n : null;
+}
+
+/** A1 name of a cell. */
+export function cellName(pos: CellPos): string {
+  return `${columnLetter(pos.col)}${pos.row}`;
+}
+
+/** Parse an A1 name such as `b12` or `$C$3`; null when invalid or outside the sheet. */
+export function parseCellName(text: string): CellPos | null {
+  const match = /^\s*\$?([A-Za-z]{1,3})\$?(\d{1,7})\s*$/.exec(text);
+  if (!match) return null;
+  const col = columnIndex(match[1]!);
+  const row = Number(match[2]);
+  if (col === null || row < 1 || row > MAX_ROW) return null;
+  return { row, col };
+}
+
+/** Parse `A1`, `A1:C3` (any corner order) into a range; null when invalid. */
+export function parseRange(text: string): CellRange | null {
+  const parts = text.split(":");
+  if (parts.length > 2) return null;
+  const a = parseCellName(parts[0]!);
+  const b = parts.length === 2 ? parseCellName(parts[1]!) : a;
+  if (!a || !b) return null;
+  return rangeOf({ anchor: a, focus: b });
+}
+
+/** The range covered by a selection. */
+export function rangeOf(selection: SheetSelection): CellRange {
+  const { anchor, focus } = selection;
+  return {
+    top: Math.min(anchor.row, focus.row),
+    left: Math.min(anchor.col, focus.col),
+    bottom: Math.max(anchor.row, focus.row),
+    right: Math.max(anchor.col, focus.col),
+  };
+}
+
+/** A1 name of a range (`B2` for one cell, else `B2:D5`). */
+export function rangeName(range: CellRange): string {
+  const start = cellName({ row: range.top, col: range.left });
+  if (range.top === range.bottom && range.left === range.right) return start;
+  return `${start}:${cellName({ row: range.bottom, col: range.right })}`;
+}
+
+/** Number of cells in a range. */
+export function rangeSize(range: CellRange): number {
+  return (range.bottom - range.top + 1) * (range.right - range.left + 1);
+}
+
+/** Whether a cell lies in a range. */
+export function inRange(range: CellRange, pos: CellPos): boolean {
+  return pos.row >= range.top && pos.row <= range.bottom && pos.col >= range.left && pos.col <= range.right;
+}
+
+/** A selection of the single cell `pos`. */
+export function selectCell(pos: CellPos): SheetSelection {
+  return { anchor: { ...pos }, focus: { ...pos } };
+}
+
+function clamp(value: number, low: number, high: number): number {
+  return Math.min(Math.max(value, low), high);
+}
+
+/**
+ * Move the active cell by `(dRow, dCol)` within `rows` × `columns`. With `extend`
+ * (Shift) the anchor stays and the selection grows; otherwise it collapses.
+ */
+export function moveSelection(
+  selection: SheetSelection,
+  dRow: number,
+  dCol: number,
+  extend: boolean,
+  rows: number,
+  columns: number,
+): SheetSelection {
+  const focus = {
+    row: clamp(selection.focus.row + dRow, 1, rows),
+    col: clamp(selection.focus.col + dCol, 1, columns),
+  };
+  return extend ? { anchor: { ...selection.anchor }, focus } : selectCell(focus);
+}
+
+/**
+ * Rows and columns the grid shows for a sheet: the used range plus room to grow
+ * (at least 100 × 26), and at least far enough to include `focus`.
+ */
+export function gridExtent(sheet: Pick<SheetInfo, "rows" | "columns">, focus?: CellPos): { rows: number; columns: number } {
+  const rows = Math.max(100, sheet.rows + 50, (focus?.row ?? 0) + 20);
+  const columns = Math.max(26, sheet.columns + 5, (focus?.col ?? 0) + 3);
+  return { rows: Math.min(rows, MAX_ROW), columns: Math.min(columns, MAX_GRID_COLUMNS, MAX_COLUMN) };
+}
+
+/** Index of the data block that holds `row`. */
+export function blockOf(row: number): number {
+  return Math.floor((row - 1) / BLOCK_ROWS);
+}
+
+/** The `/cells` range of data block `block` across `columns` columns. */
+export function blockRange(block: number, columns: number): string {
+  const top = block * BLOCK_ROWS + 1;
+  return `A${top}:${columnLetter(columns)}${top + BLOCK_ROWS - 1}`;
+}
+
+/** First and last (inclusive) row to render for a scroll position. */
+export function visibleRows(scrollTop: number, viewportHeight: number, rows: number, overscan = 10): { first: number; last: number } {
+  const first = clamp(Math.floor(scrollTop / ROW_HEIGHT) + 1 - overscan, 1, Math.max(rows, 1));
+  const last = clamp(Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + overscan, first, Math.max(rows, 1));
+  return { first, last };
+}
+
+/** Width in CSS px of a column whose width is given in characters (Excel units). */
+export function columnPx(widthChars: number | undefined): number {
+  if (widthChars === undefined || !Number.isFinite(widthChars) || widthChars <= 0) return DEFAULT_COLUMN_PX;
+  return clamp(Math.round(widthChars * 7 + 5), MIN_COLUMN_PX, MAX_COLUMN_PX);
+}
+
+/** A value accepted by the `set_cell` edit operation. */
+export type CellValue = string | number | boolean | null;
+
+const NUMBER_RE = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+
+/**
+ * Turn the text typed into a cell into the value written with `set_cell`:
+ * empty → null (clear), `=...` → formula, numbers → number (`12%` → 0.12,
+ * thousands separators allowed), `TRUE`/`FALSE` → boolean, a leading `'` keeps the
+ * rest as literal text, anything else → text.
+ */
+export function parseInput(text: string): CellValue {
+  if (text === "") return null;
+  if (text.startsWith("'")) return text.slice(1);
+  if (text.startsWith("=") && text.length > 1) return text;
+  const trimmed = text.trim();
+  const upper = trimmed.toUpperCase();
+  if (upper === "TRUE") return true;
+  if (upper === "FALSE") return false;
+  const percent = trimmed.endsWith("%");
+  const plain = (percent ? trimmed.slice(0, -1) : trimmed).replace(/,(?=\d{3}(\D|$))/g, "");
+  if (NUMBER_RE.test(plain)) {
+    const value = Number(plain);
+    if (Number.isFinite(value)) return percent ? value / 100 : value;
+  }
+  return text;
+}
+
+/** The text shown in the formula bar / cell editor for a cell (formula or raw value). */
+export function editText(cell: CellData | undefined): string {
+  if (!cell) return "";
+  if (cell.formula) return cell.formula;
+  const { value } = cell;
+  if (value === null || value === undefined) return "";
+  if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
+  if (typeof value === "string" && cell.type === "string" && (value.startsWith("=") || parseInput(value) !== value)) {
+    // Text that would be read back as a number/formula/boolean keeps its quote.
+    return `'${value}`;
+  }
+  return String(value);
+}
+
+function decimalsOf(format: string): number | null {
+  const match = /0(?:\.(0+))?/.exec(format);
+  if (!match) return null;
+  return match[1]?.length ?? 0;
+}
+
+/** Format a number for display, honouring simple number formats (`0.00`, `#,##0`, `0%`). */
+export function formatNumber(value: number, format = "General"): string {
+  const fmt = format.split(";")[0] ?? "General";
+  if (fmt !== "General" && !/[yYmMdDhHsS@]/.test(fmt.replace(/"[^"]*"/g, ""))) {
+    const percent = fmt.includes("%");
+    const decimals = decimalsOf(fmt);
+    if (decimals !== null) {
+      const scaled = percent ? value * 100 : value;
+      const grouped = fmt.includes(",");
+      const text = scaled.toLocaleString("en-US", {
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals,
+        useGrouping: grouped,
+      });
+      return percent ? `${text}%` : text;
+    }
+  }
+  if (Number.isInteger(value)) return String(value);
+  const text = Number(value.toPrecision(10)).toString();
+  return text;
+}
+
+/** The text a grid cell shows (formula results and simple number formats applied). */
+export function displayText(cell: CellData | undefined): string {
+  if (!cell) return "";
+  const { value } = cell;
+  if (value === null || value === undefined) return "";
+  if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
+  if (typeof value === "number") return formatNumber(value, cell.number_format ?? "General");
+  if (cell.type === "date" || /^\d{4}-\d{2}-\d{2}T00:00:00$/.test(value)) {
+    return value.replace(/T00:00:00$/, "").replace("T", " ");
+  }
+  return value;
+}
+
+/** Whether a cell's display text is right-aligned (numbers and dates, as in Excel). */
+export function alignsRight(cell: CellData | undefined): boolean {
+  if (!cell) return false;
+  return typeof cell.value === "number" || cell.type === "date";
+}
+
+/** CSS colour of an ARGB/RGB hex fill such as `FFFFFF00`; null when not usable. */
+export function fillCss(argb: string | null | undefined): string | null {
+  if (!argb || !/^([0-9A-Fa-f]{2})?[0-9A-Fa-f]{6}$/.test(argb)) return null;
+  return `#${argb.slice(-6).toUpperCase()}`;
+}
+
+/**
+ * The edit operation that writes `text` into `pos` of sheet `sheet`, or null when the
+ * text equals what the cell already holds (nothing to do).
+ */
+export function writeOperation(sheet: number, pos: CellPos, text: string, current: CellData | undefined): EditOperation | null {
+  if (text === editText(current)) return null;
+  return { op: "set_cell", params: { sheet, cell: cellName(pos), value: parseInput(text) } };
+}
+
+/** The edit operation that clears the values of `range` (formatting kept); null when already empty. */
+export function clearOperation(sheet: number, range: CellRange, cells: ReadonlyMap<string, CellData>): EditOperation | null {
+  let any = false;
+  for (const cell of cells.values()) {
+    if (inRange(range, { row: cell.row, col: cell.column })) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) return null;
+  if (rangeSize(range) === 1) {
+    return { op: "set_cell", params: { sheet, cell: rangeName(range), value: null } };
+  }
+  return { op: "clear_range", params: { sheet, range: rangeName(range) } };
+}
+
+/** Sheets shown as tabs: visible ones (all sheets when none is visible). */
+export function visibleSheets(sheets: readonly SheetInfo[]): SheetInfo[] {
+  const shown = sheets.filter((s) => s.state === "visible");
+  return shown.length ? shown : [...sheets];
+}

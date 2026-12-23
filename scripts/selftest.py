@@ -340,6 +340,27 @@ def check_drawing(t: SelfTest, ids: dict[str, str]) -> None:
     )
 
 
+def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
+    for fmt in ("xlsx", "csv", "ods"):
+        if fmt not in ids:
+            continue
+        base = f"/docs/{ids[fmt]}"
+        t.check(
+            f"sheet.{fmt}.sheets",
+            "試算表查詢",
+            f"{fmt} /sheets",
+            lambda base=base: f"{len(t.get_json(base + '/sheets')['sheets'])} sheets",
+        )
+        t.check(
+            f"sheet.{fmt}.cells",
+            "試算表查詢",
+            f"{fmt} /cells",
+            lambda base=base: expect(
+                t.get_json(base + "/cells?range=A1:Z100")["count"] > 0, "no cells"
+            ),
+        )
+
+
 def check_multipart(t: SelfTest, ids: dict[str, str]) -> None:
     if "pdf" not in ids:
         return
@@ -540,6 +561,7 @@ def main() -> int:
             ids = check_formats(t, samples, args.quick)
             check_edits(t, ids)
             check_drawing(t, ids)
+            check_sheets(t, ids)
             check_multipart(t, ids)
             check_security(t)
             check_quality(t)

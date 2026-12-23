@@ -1,8 +1,9 @@
 /**
  * Document workspace: resolves the view of a document from its format (format
  * routing) and hosts that view. The generic viewer (T111) serves the `viewer`,
- * `image` and `text` views and the PDF page editor (T112a) the `pdf` view; the
- * editors of T113–T117 show a placeholder until they are implemented.
+ * `image` and `text` views, the PDF page editor (T112) the `pdf` view and the
+ * spreadsheet view (T113) the `spreadsheet` view; the editors of T114–T117 show a
+ * placeholder until they are implemented.
  */
 
 import type { AppContext } from "../context";
@@ -10,10 +11,14 @@ import { h, saveBlob } from "../dom";
 import { formatBytes, VIEW_LABELS, VIEW_TASKS, viewForFormat, type ViewName } from "../formats";
 import { describeError, formatTime } from "./home";
 import { renderPdfEditor } from "./pdf-editor";
+import { renderSpreadsheet } from "./spreadsheet";
 import { renderViewer } from "./viewer";
 
 /** Views served by the generic paged viewer (T111). */
 const VIEWER_VIEWS: ReadonlySet<ViewName> = new Set<ViewName>(["viewer", "image", "text"]);
+
+/** Formats the spreadsheet view (T113) can open (`/sheets`, `/cells`). */
+const SPREADSHEET_FORMATS: ReadonlySet<string> = new Set(["xlsx", "xls", "ods", "csv", "tsv"]);
 
 /** Render the workspace of document `id` with `view` (null = routed by format). */
 export function renderDocument(
@@ -94,6 +99,8 @@ export function renderDocument(
       );
       if (view === "pdf" && doc.format === "pdf") {
         disposeView = renderPdfEditor(viewHost, ctx, doc);
+      } else if (view === "spreadsheet" && SPREADSHEET_FORMATS.has(doc.format)) {
+        disposeView = renderSpreadsheet(viewHost, ctx, doc);
       } else if (VIEWER_VIEWS.has(view)) {
         disposeView = renderViewer(viewHost, ctx, doc, { textFirst: view === "text" });
       } else {

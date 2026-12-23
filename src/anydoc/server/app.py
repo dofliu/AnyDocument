@@ -69,11 +69,13 @@ from anydoc.server.edits import (
     InvalidOperationError,
     NothingToRedoError,
     NothingToUndoError,
+    editable_formats,
     operation_specs,
 )
 from anydoc.server.limits import RateLimiter, RateLimitMiddleware
 from anydoc.server.proxy import ProxyHeadersMiddleware
 from anydoc.server.settings import ServerSettings
+from anydoc.server.sheets import SheetNotFoundError, sheet_cells, workbook_sheets
 from anydoc.server.store import (
     DocumentRecord,
     SessionLimitError,
@@ -105,6 +107,7 @@ _ERROR_STATUS: tuple[tuple[type[AnyDocError], int, str], ...] = (
     (SessionLimitError, 429, "too_many_sessions"),
     (PartNotFoundError, 404, "part_not_found"),
     (DrawingItemNotFoundError, 404, "item_not_found"),
+    (SheetNotFoundError, 404, "item_not_found"),
     (UnknownTargetError, 400, "unknown_target"),
     (InvalidPartSelectionError, 400, "invalid_part_selection"),
     (InvalidOperationError, 400, "invalid_operation"),
@@ -373,6 +376,66 @@ class BlockList(BaseModel):
     format: str
     count: int
     blocks: list[BlockItem]
+
+
+class SheetItem(BaseModel):
+    """A worksheet with its used range and (XLSX/XLS) layout."""
+
+    index: int
+    name: str
+    state: str = Field(description="`visible`, `hidden` or `veryHidden`.")
+    dimensions: str | None = Field(description="Used range such as `A1:E4`; null if empty.")
+    rows: int = Field(description="Last used row (0 if empty).")
+    columns: int = Field(description="Last used column (0 if empty).")
+    merged: list[str] = Field(default_factory=list, description="Merged ranges.")
+    column_widths: dict[str, float] = Field(
+        default_factory=dict, description="Column letter to width in characters."
+    )
+    row_heights: dict[str, float] = Field(
+        default_factory=dict, description="Row number to height in points."
+    )
+    hidden_rows: list[int] = Field(default_factory=list)
+    hidden_columns: list[str] = Field(default_factory=list)
+    freeze_panes: str | None = Field(None, description="Top-left unfrozen cell, e.g. `B2`.")
+
+
+class SheetList(BaseModel):
+    """The sheets of a spreadsheet."""
+
+    id: str
+    format: str
+    editable: bool = Field(description="Whether the cells can be changed with `/edit`.")
+    count: int
+    sheets: list[SheetItem]
+
+
+class CellItem(BaseModel):
+    """A non-empty cell."""
+
+    coordinate: str
+    row: int
+    column: int
+    value: str | float | bool | None = Field(
+        description="Value (formula result for formulas; dates as ISO 8601 text)."
+    )
+    type: str = Field(description="`string`, `number`, `boolean`, `date`, `formula` or `error`.")
+    formula: str | None = Field(None, description="Formula text (with `=`) or null.")
+    number_format: str | None = None
+    bold: bool | None = None
+    italic: bool | None = None
+    fill_color: str | None = Field(None, description="Solid fill as ARGB hex.")
+
+
+class CellList(BaseModel):
+    """The non-empty cells of a range of one sheet."""
+
+    id: str
+    format: str
+    sheet: int = Field(description="0-based index of the sheet.")
+    name: str = Field(description="Name of the sheet.")
+    range: str = Field(description="The queried range, e.g. `A1:Z100`.")
+    count: int
+    cells: list[CellItem]
 
 
 class ConversionTargetInfo(BaseModel):
@@ -1135,6 +1198,66 @@ def create_app(
             format=record.format,
             count=len(found.blocks),
             blocks=[BlockItem(**item) for item in found.blocks],
+        )
+
+    @app.get(
+        "/docs/{doc_id}/sheets",
+        response_model=SheetList,
+        response_model_exclude_unset=True,
+        tags=["spreadsheet"],
+        responses=_errors(400, 404, 422, 501),
+    )
+    def sheets(record: _RecordDep) -> SheetList:
+        """List the sheets of an XLSX/XLS/ODS/CSV/TSV spreadsheet with used ranges and layout."""
+        found = workbook_sheets(record.path, record.format)
+        return SheetList(
+            id=record.id,
+            format=record.format,
+            editable=record.format in editable_formats(),
+            count=len(found),
+            sheets=[SheetItem(**item) for item in found],
+        )
+
+    @app.get(
+        "/docs/{doc_id}/cells",
+        response_model=CellList,
+        response_model_exclude_unset=True,
+        tags=["spreadsheet"],
+        responses=_errors(400, 404, 422, 501),
+    )
+    def cells(
+        record: _RecordDep,
+        sheet: Annotated[
+            str | None,
+            Query(
+                min_length=1,
+                max_length=255,
+                description="Sheet name or 0-based index (default: the first sheet).",
+            ),
+        ] = None,
+        cell_range: Annotated[
+            str | None,
+            Query(
+                alias="range",
+                min_length=1,
+                max_length=32,
+                description="Range such as `A1:Z100` (default); at most 100,000 cells.",
+            ),
+        ] = None,
+    ) -> CellList:
+        """Return the non-empty cells of a range with values, formulas and basic styles."""
+        try:
+            window = sheet_cells(record.path, record.format, sheet, cell_range)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return CellList(
+            id=record.id,
+            format=record.format,
+            sheet=window.sheet,
+            name=window.name,
+            range=window.range,
+            count=len(window.cells),
+            cells=[CellItem(**item) for item in window.cells],
         )
 
     @app.get(

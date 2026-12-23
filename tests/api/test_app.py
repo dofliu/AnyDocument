@@ -381,6 +381,8 @@ def test_openapi_schema(client: TestClient) -> None:
         "/docs/{doc_id}/entities/{handle}",
         "/docs/{doc_id}/layers",
         "/docs/{doc_id}/blocks",
+        "/docs/{doc_id}/sheets",
+        "/docs/{doc_id}/cells",
         "/docs/{doc_id}/conversions",
         "/docs/{doc_id}/convert",
         "/docs/{doc_id}/operations",
