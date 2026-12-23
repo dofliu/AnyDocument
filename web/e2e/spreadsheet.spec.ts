@@ -108,3 +108,81 @@ test("shows a CSV read-only", async ({ page }) => {
   await expect(page.getByTestId("sheet-editor")).toHaveCount(0);
   await expect(page.getByTestId("sheet-tabs").getByRole("tab")).toHaveText(["Sheet1"]);
 });
+
+test("manages sheets, formats cells and resizes a column", async ({ page }) => {
+  const id = await upload(page, "品名,數量\n蘋果,3\n香蕉,4\n", "xlsx");
+  await page.goto(`/#/docs/${id}`);
+  const view = page.getByTestId("spreadsheet");
+  const tabs = page.getByTestId("sheet-tabs").getByRole("tab");
+  const done = async (version: number) => {
+    await expect(view).toHaveAttribute("data-version", String(version));
+    await expect(view).toHaveAttribute("aria-busy", "false");
+  };
+  await expect(cell(page, 3, 2)).toHaveText("4");
+  const first = (await tabs.first().textContent())!;
+
+  // Add a sheet, refer to the first one, then rename the first one.
+  await page.getByTestId("sheet-add").click();
+  await done(1);
+  await expect(tabs).toHaveText([first, "工作表1"]);
+  await expect(view).toHaveAttribute("data-sheet", "1");
+  await cell(page, 1, 1).click();
+  await page.keyboard.type(`='${first}'!B2+1`);
+  await page.keyboard.press("Enter");
+  await done(2);
+  await expect(cell(page, 1, 1)).toHaveText("4");
+  await tabs.first().dblclick();
+  await page.getByTestId("sheet-rename").fill("2026 庫存");
+  await page.getByTestId("sheet-rename").press("Enter");
+  await done(3);
+  await expect(tabs).toHaveText(["2026 庫存", "工作表1"]);
+  const moved = await page.request.get(`/api/docs/${id}/cells?sheet=工作表1&range=A1`);
+  expect(((await moved.json()) as { cells: unknown[] }).cells[0]).toMatchObject({ formula: "='2026 庫存'!B2+1", value: 4 });
+
+  // Copy, move and delete through the menu; undo the deletion.
+  await tabs.first().click({ button: "right" });
+  await page.getByTestId("sheet-menu-copy").click();
+  await done(4);
+  await expect(tabs).toHaveText(["2026 庫存", "2026 庫存 (2)", "工作表1"]);
+  await page.getByTestId("sheet-menu-button").click();
+  await page.getByTestId("sheet-menu-right").click();
+  await done(5);
+  await expect(tabs).toHaveText(["2026 庫存", "工作表1", "2026 庫存 (2)"]);
+  await expect(cell(page, 2, 1)).toHaveText("蘋果");
+  await page.getByTestId("sheet-menu-button").click();
+  await page.getByTestId("sheet-menu-delete").click();
+  await done(6);
+  await expect(tabs).toHaveText(["2026 庫存", "工作表1"]);
+
+  // Format the whole column B, and fill an empty cell.
+  await tabs.first().click();
+  await expect(cell(page, 2, 2)).toHaveText("3");
+  await page.locator('thead th[data-col="2"]').click();
+  await expect(view).toHaveAttribute("data-selection", "B:B");
+  await page.getByTestId("sheet-number-format").selectOption("0.00");
+  await done(7);
+  await expect(cell(page, 2, 2)).toHaveText("3.00");
+  await page.getByTestId("sheet-bold").click();
+  await done(8);
+  await expect(cell(page, 3, 2)).toHaveCSS("font-weight", "700");
+  await page.getByTestId("sheet-align-center").click();
+  await done(9);
+  await expect(cell(page, 3, 2)).toHaveCSS("text-align", "center");
+  await cell(page, 5, 3).click();
+  await page.getByTestId("sheet-fill-color").fill("#00ff00");
+  await done(10);
+  await expect(cell(page, 5, 3)).toHaveCSS("background-color", "rgb(0, 255, 0)");
+
+  // Drag the right border of column A 60 px to the right.
+  const head = page.locator('thead th[data-col="1"]');
+  const before = (await head.boundingBox())!;
+  await page.mouse.move(before.x + before.width - 2, before.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(before.x + before.width + 58, before.y + 8, { steps: 4 });
+  await page.mouse.up();
+  await done(11);
+  expect((await head.boundingBox())!.width).toBeCloseTo(before.width + 60, 0);
+  await page.getByTestId("sheet-undo").click();
+  await done(10);
+  expect((await head.boundingBox())!.width).toBeCloseTo(before.width, 0);
+});

@@ -1,7 +1,8 @@
 /**
- * Pure helpers of the spreadsheet view (T113a): A1 cell names, the selection and its
+ * Pure helpers of the spreadsheet view (T113): A1 cell names, the selection and its
  * movement, the grid extent and data blocks, the text typed into a cell turned into
- * a value for `set_cell`, and the display text of a cell. Kept free of DOM access so
+ * a value for `set_cell`, the display text of a cell, sheet names and positions, and
+ * the formatting operations of the toolbar. Kept free of DOM access so
  * they are unit-tested directly.
  */
 
@@ -37,10 +38,14 @@ export interface CellRange {
   right: number;
 }
 
-/** The selection: `anchor` is where it started, `focus` the active (cursor) cell. */
+/**
+ * The selection: `anchor` is where it started, `focus` the active (cursor) cell. With
+ * `span` it covers the whole columns (`"cols"`) or rows (`"rows"`) from anchor to focus.
+ */
 export interface SheetSelection {
   anchor: CellPos;
   focus: CellPos;
+  span?: "rows" | "cols";
 }
 
 /** Column letters of 1-based column `index` (1 → `A`, 27 → `AA`). */
@@ -79,6 +84,24 @@ export function parseCellName(text: string): CellPos | null {
   return { row, col };
 }
 
+/** Parse `A1`, `A1:C3` (any corner order), `B:D` or `2:4` into a selection; null when invalid. */
+export function parseSelection(text: string): SheetSelection | null {
+  const cols = /^\s*\$?([A-Za-z]{1,3})\s*:\s*\$?([A-Za-z]{1,3})\s*$/.exec(text);
+  if (cols) {
+    const a = columnIndex(cols[1]!);
+    const b = columnIndex(cols[2]!);
+    return a === null || b === null ? null : selectSpan("cols", a, b);
+  }
+  const rows = /^\s*\$?(\d{1,7})\s*:\s*\$?(\d{1,7})\s*$/.exec(text);
+  if (rows) {
+    const [a, b] = [Number(rows[1]), Number(rows[2])];
+    return Math.min(a, b) < 1 || Math.max(a, b) > MAX_ROW ? null : selectSpan("rows", a, b);
+  }
+  const range = parseRange(text);
+  if (!range) return null;
+  return { anchor: { row: range.top, col: range.left }, focus: { row: range.bottom, col: range.right } };
+}
+
 /** Parse `A1`, `A1:C3` (any corner order) into a range; null when invalid. */
 export function parseRange(text: string): CellRange | null {
   const parts = text.split(":");
@@ -91,7 +114,13 @@ export function parseRange(text: string): CellRange | null {
 
 /** The range covered by a selection. */
 export function rangeOf(selection: SheetSelection): CellRange {
-  const { anchor, focus } = selection;
+  const { anchor, focus, span } = selection;
+  if (span === "cols") {
+    return { top: 1, left: Math.min(anchor.col, focus.col), bottom: MAX_ROW, right: Math.max(anchor.col, focus.col) };
+  }
+  if (span === "rows") {
+    return { top: Math.min(anchor.row, focus.row), left: 1, bottom: Math.max(anchor.row, focus.row), right: MAX_COLUMN };
+  }
   return {
     top: Math.min(anchor.row, focus.row),
     left: Math.min(anchor.col, focus.col),
@@ -100,8 +129,10 @@ export function rangeOf(selection: SheetSelection): CellRange {
   };
 }
 
-/** A1 name of a range (`B2` for one cell, else `B2:D5`). */
+/** A1 name of a range (`B2` for one cell, `B:D` whole columns, `2:4` whole rows, else `B2:D5`). */
 export function rangeName(range: CellRange): string {
+  if (range.top === 1 && range.bottom === MAX_ROW) return `${columnLetter(range.left)}:${columnLetter(range.right)}`;
+  if (range.left === 1 && range.right === MAX_COLUMN) return `${range.top}:${range.bottom}`;
   const start = cellName({ row: range.top, col: range.left });
   if (range.top === range.bottom && range.left === range.right) return start;
   return `${start}:${cellName({ row: range.bottom, col: range.right })}`;
@@ -122,6 +153,12 @@ export function selectCell(pos: CellPos): SheetSelection {
   return { anchor: { ...pos }, focus: { ...pos } };
 }
 
+/** A selection of whole columns or rows `from`..`to`; the active cell is in the first row/column. */
+export function selectSpan(span: "rows" | "cols", from: number, to = from): SheetSelection {
+  const at = (index: number): CellPos => (span === "cols" ? { row: 1, col: index } : { row: index, col: 1 });
+  return { anchor: at(from), focus: at(to), span };
+}
+
 function clamp(value: number, low: number, high: number): number {
   return Math.min(Math.max(value, low), high);
 }
@@ -138,6 +175,13 @@ export function moveSelection(
   rows: number,
   columns: number,
 ): SheetSelection {
+  if (extend && selection.span) {
+    // Whole rows/columns only grow along their own axis.
+    const { span, anchor, focus } = selection;
+    return span === "cols"
+      ? selectSpan(span, anchor.col, clamp(focus.col + dCol, 1, columns))
+      : selectSpan(span, anchor.row, clamp(focus.row + dRow, 1, rows));
+  }
   const focus = {
     row: clamp(selection.focus.row + dRow, 1, rows),
     col: clamp(selection.focus.col + dCol, 1, columns),
@@ -177,6 +221,11 @@ export function visibleRows(scrollTop: number, viewportHeight: number, rows: num
 export function columnPx(widthChars: number | undefined): number {
   if (widthChars === undefined || !Number.isFinite(widthChars) || widthChars <= 0) return DEFAULT_COLUMN_PX;
   return clamp(Math.round(widthChars * 7 + 5), MIN_COLUMN_PX, MAX_COLUMN_PX);
+}
+
+/** Width in characters (Excel units, two decimals) of a column `px` CSS px wide. */
+export function columnChars(px: number): number {
+  return Math.round(((clamp(px, MIN_COLUMN_PX, MAX_COLUMN_PX) - 5) / 7) * 100) / 100;
 }
 
 /** A value accepted by the `set_cell` edit operation. */
@@ -236,12 +285,14 @@ export function formatNumber(value: number, format = "General"): string {
     if (decimals !== null) {
       const scaled = percent ? value * 100 : value;
       const grouped = fmt.includes(",");
-      const text = scaled.toLocaleString("en-US", {
+      const prefix = /^"([^"]*)"/.exec(fmt)?.[1] ?? "";
+      const text = Math.abs(scaled).toLocaleString("en-US", {
         minimumFractionDigits: decimals,
         maximumFractionDigits: decimals,
         useGrouping: grouped,
       });
-      return percent ? `${text}%` : text;
+      const sign = scaled < 0 && /[1-9]/.test(text) ? "-" : "";
+      return `${sign}${prefix}${text}${percent ? "%" : ""}`;
     }
   }
   if (Number.isInteger(value)) return String(value);
@@ -262,9 +313,17 @@ export function displayText(cell: CellData | undefined): string {
   return value;
 }
 
-/** Whether a cell's display text is right-aligned (numbers and dates, as in Excel). */
+/** The explicit alignment of a cell the toolbar can show; null for the default. */
+export function alignmentOf(cell: CellData | undefined): Alignment | null {
+  const value = cell?.horizontal;
+  return value === "left" || value === "center" || value === "right" ? value : null;
+}
+
+/** Whether a cell's text is right-aligned: explicitly, else numbers and dates (as in Excel). */
 export function alignsRight(cell: CellData | undefined): boolean {
   if (!cell) return false;
+  const explicit = alignmentOf(cell);
+  if (explicit) return explicit === "right";
   return typeof cell.value === "number" || cell.type === "date";
 }
 
@@ -283,11 +342,26 @@ export function writeOperation(sheet: number, pos: CellPos, text: string, curren
   return { op: "set_cell", params: { sheet, cell: cellName(pos), value: parseInput(text) } };
 }
 
-/** The edit operation that clears the values of `range` (formatting kept); null when already empty. */
-export function clearOperation(sheet: number, range: CellRange, cells: ReadonlyMap<string, CellData>): EditOperation | null {
+/**
+ * The edit operation that clears the values of `range` (formatting kept); null when
+ * already empty. Whole rows/columns are cut to `used`, the extent of the used range.
+ */
+export function clearOperation(
+  sheet: number,
+  selected: CellRange,
+  cells: ReadonlyMap<string, CellData>,
+  used?: { rows: number; columns: number },
+): EditOperation | null {
+  const range = { ...selected };
   let any = false;
+  if (range.bottom === MAX_ROW || range.right === MAX_COLUMN) {
+    range.bottom = Math.min(range.bottom, used?.rows ?? 0);
+    range.right = Math.min(range.right, used?.columns ?? 0);
+    if (range.bottom < range.top || range.right < range.left) return null;
+    any = true; // rows further down may not be loaded, so leave the check to the server
+  }
   for (const cell of cells.values()) {
-    if (inRange(range, { row: cell.row, col: cell.column })) {
+    if (cell.type !== "blank" && inRange(range, { row: cell.row, col: cell.column })) {
       any = true;
       break;
     }
@@ -303,4 +377,104 @@ export function clearOperation(sheet: number, range: CellRange, cells: ReadonlyM
 export function visibleSheets(sheets: readonly SheetInfo[]): SheetInfo[] {
   const shown = sheets.filter((s) => s.state === "visible");
   return shown.length ? shown : [...sheets];
+}
+
+/** Longest sheet name. */
+export const MAX_SHEET_NAME = 31;
+
+/** Why `name` cannot be used for a sheet (a message for the user), or null when it can. */
+export function sheetNameError(name: string, sheets: readonly SheetInfo[], ignoreIndex?: number): string | null {
+  if (name.trim() === "") return "工作表名稱不可空白";
+  if ([...name].length > MAX_SHEET_NAME) return `工作表名稱最多 ${MAX_SHEET_NAME} 個字元`;
+  if (/[[\]:*?/\\]/.test(name)) return "工作表名稱不可包含 [ ] : * ? / \\";
+  if (name.startsWith("'") || name.endsWith("'")) return "工作表名稱不可以單引號開頭或結尾";
+  const lower = name.toLowerCase();
+  if (sheets.some((s) => s.index !== ignoreIndex && s.name.toLowerCase() === lower)) return `已有名為「${name}」的工作表`;
+  return null;
+}
+
+/** The first free name `工作表1`, `工作表2`, ... for a new sheet. */
+export function newSheetName(sheets: readonly SheetInfo[]): string {
+  for (let n = 1; ; n++) {
+    const name = `工作表${n}`;
+    if (!sheetNameError(name, sheets)) return name;
+  }
+}
+
+/** The first free name `<name> (2)`, `<name> (3)`, ... for a copy (shortened to fit). */
+export function copySheetName(name: string, sheets: readonly SheetInfo[]): string {
+  for (let n = 2; ; n++) {
+    const suffix = ` (${n})`;
+    const copy = [...name].slice(0, MAX_SHEET_NAME - suffix.length).join("") + suffix;
+    if (!sheetNameError(copy, sheets)) return copy;
+  }
+}
+
+/**
+ * The position sheet `index` takes when moved one tab left (-1) or right (1), stepping
+ * over hidden sheets; null at the end of the tabs.
+ */
+export function movedSheetIndex(sheets: readonly SheetInfo[], index: number, step: -1 | 1): number | null {
+  const shown = visibleSheets(sheets);
+  const at = shown.findIndex((s) => s.index === index);
+  return at < 0 ? null : (shown[at + step]?.index ?? null);
+}
+
+/** Alignments offered by the toolbar. */
+export type Alignment = "left" | "center" | "right";
+
+/** Number formats offered by the toolbar: format code and label. */
+export const NUMBER_FORMATS: readonly { code: string; label: string }[] = [
+  { code: "General", label: "通用格式" },
+  { code: "0", label: "整數 (0)" },
+  { code: "0.00", label: "數值 (0.00)" },
+  { code: "#,##0", label: "千分位 (#,##0)" },
+  { code: "#,##0.00", label: "千分位 (#,##0.00)" },
+  { code: "0%", label: "百分比 (0%)" },
+  { code: "0.00%", label: "百分比 (0.00%)" },
+  { code: '"$"#,##0.00', label: "貨幣 ($#,##0.00)" },
+  { code: "yyyy-mm-dd", label: "日期 (yyyy-mm-dd)" },
+  { code: "@", label: "文字 (@)" },
+];
+
+/** A formatting change of the toolbar. */
+export type FormatChange =
+  | { kind: "bold" | "italic"; on: boolean }
+  | { kind: "fill"; color: string | null }
+  | { kind: "align"; align: Alignment | null }
+  | { kind: "number"; code: string };
+
+/** The edit operation that applies `change` to `range` of sheet `sheet`. */
+export function formatOperation(sheet: number, range: CellRange, change: FormatChange): EditOperation {
+  const target = { sheet, range: rangeName(range) };
+  switch (change.kind) {
+    case "bold":
+      return { op: "set_font", params: { ...target, bold: change.on } };
+    case "italic":
+      return { op: "set_font", params: { ...target, italic: change.on } };
+    case "fill":
+      return { op: "set_fill", params: { ...target, color: change.color?.replace("#", "").toUpperCase() ?? null } };
+    case "align":
+      return { op: "set_alignment", params: { ...target, horizontal: change.align ?? "general" } };
+    case "number":
+      return { op: "set_number_format", params: { ...target, format: change.code } };
+  }
+}
+
+/** Most operations one `/edit` request may carry. */
+const MAX_OPERATIONS = 100;
+
+/**
+ * Operations that set column `col` to `px` CSS px wide — together with every selected
+ * column when `col` is one of several whole selected columns (as in Excel).
+ */
+export function columnWidthOperations(sheet: number, col: number, px: number, selection: SheetSelection): EditOperation[] {
+  const range = rangeOf(selection);
+  const all = selection.span === "cols" && col >= range.left && col <= range.right && range.right - range.left < MAX_OPERATIONS;
+  const [first, last] = all ? [range.left, range.right] : [col, col];
+  const width = columnChars(px);
+  return Array.from({ length: last - first + 1 }, (_, i) => ({
+    op: "set_column_width",
+    params: { sheet, column: columnLetter(first + i), width },
+  }));
 }

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mountApp, type MountedApp } from "../src/app";
 import { ApiKeyStore } from "../src/config";
-import { parseCellName, parseRange, rangeOf } from "../src/spreadsheet-model";
+import { cellName, parseCellName, parseRange, parseSelection, rangeOf } from "../src/spreadsheet-model";
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -13,6 +13,9 @@ interface FakeSheet {
   name: string;
   state?: string;
   cells: Map<string, Value>;
+  /** Formatting by cell name. */
+  styles?: Map<string, Record<string, unknown>>;
+  widths?: Record<string, number>;
 }
 
 /** A fake API holding sheets of cells and a version history like the real server. */
@@ -35,7 +38,7 @@ class FakeServer {
   }
 
   private snapshot(): FakeSheet[] {
-    return this.sheets.map((s) => ({ ...s, cells: new Map(s.cells) }));
+    return this.sheets.map((s) => ({ ...s, cells: new Map(s.cells), styles: new Map(s.styles), widths: { ...s.widths } }));
   }
 
   private result(ops: string[]): Response {
@@ -62,8 +65,37 @@ class FakeServer {
   }
 
   private apply(op: { op: string; params: Record<string, unknown> }): void {
-    const sheet = this.sheets[op.params.sheet as number]!;
-    if (op.op === "set_cell") {
+    if (op.op === "add_sheet") {
+      this.sheets.splice(op.params.index as number, 0, { name: op.params.title as string, cells: new Map() });
+      return;
+    }
+    const at = op.params.sheet as number;
+    const sheet = this.sheets[at]!;
+    const style = (values: Record<string, unknown>) => {
+      const used = this.extent(sheet);
+      const { top, left, bottom, right } = rangeOf(parseSelection(op.params.range as string)!);
+      sheet.styles ??= new Map();
+      for (let row = top; row <= Math.min(bottom, Math.max(used.rows, 20)); row++) {
+        for (let col = left; col <= Math.min(right, Math.max(used.columns, 20)); col++) {
+          const name = cellName({ row, col });
+          sheet.styles.set(name, { ...sheet.styles.get(name), ...values });
+        }
+      }
+    };
+    if (op.op === "rename_sheet") sheet.name = op.params.title as string;
+    else if (op.op === "delete_sheet") this.sheets.splice(at, 1);
+    else if (op.op === "copy_sheet") {
+      this.sheets.splice(at + 1, 0, { ...sheet, name: op.params.title as string, cells: new Map(sheet.cells) });
+    } else if (op.op === "move_sheet") this.sheets.splice(op.params.index as number, 0, ...this.sheets.splice(at, 1));
+    else if (op.op === "set_font") {
+      const { bold, italic } = op.params;
+      style({ ...(bold === undefined ? {} : { bold }), ...(italic === undefined ? {} : { italic }) });
+    } else if (op.op === "set_fill") style({ fill_color: op.params.color === null ? null : `FF${String(op.params.color)}` });
+    else if (op.op === "set_alignment") style({ horizontal: op.params.horizontal });
+    else if (op.op === "set_number_format") style({ number_format: op.params.format });
+    else if (op.op === "set_column_width") {
+      sheet.widths = { ...sheet.widths, [op.params.column as string]: op.params.width as number };
+    } else if (op.op === "set_cell") {
       const value = op.params.value as Value;
       if (value === null) sheet.cells.delete(op.params.cell as string);
       else sheet.cells.set(op.params.cell as string, value);
@@ -124,7 +156,7 @@ class FakeServer {
             dimensions: rows ? `A1:${String.fromCharCode(64 + columns)}${rows}` : null,
             rows,
             columns,
-            column_widths: index === 0 ? { A: 20 } : {},
+            column_widths: { ...(index === 0 ? { A: 20 } : {}), ...s.widths },
           };
         }),
       });
@@ -139,13 +171,15 @@ class FakeServer {
         anchor: parseCellName(query.get("range")!.split(":")[0]!)!,
         focus: parseCellName(query.get("range")!.split(":")[1]!)!,
       });
-      const cells = [...sheet.cells.entries()]
-        .map(([coordinate, raw]) => {
+      const names = new Set([...sheet.cells.keys(), ...(sheet.styles?.keys() ?? [])]);
+      const cells = [...names]
+        .map((coordinate) => {
+          const raw = sheet.cells.get(coordinate) ?? null;
           const pos = parseCellName(coordinate)!;
           const formula = typeof raw === "string" && raw.startsWith("=") ? raw : null;
           const value = this.evaluate(sheet, raw);
-          const type = formula ? "formula" : typeof value === "number" ? "number" : typeof value === "boolean" ? "boolean" : "string";
-          return { coordinate, row: pos.row, column: pos.col, value, type, formula, bold: coordinate === "A1" };
+          const type = formula ? "formula" : typeof value === "number" ? "number" : typeof value === "boolean" ? "boolean" : value === null ? "blank" : "string";
+          return { coordinate, row: pos.row, column: pos.col, value, type, formula, bold: coordinate === "A1", ...sheet.styles?.get(coordinate) };
         })
         .filter((c) => c.row >= range.top && c.row <= range.bottom && c.column >= range.left && c.column <= range.right);
       return json({ id: "x1", format: this.format, sheet: 0, name: sheet.name, range: query.get("range"), count: cells.length, cells });
@@ -621,5 +655,328 @@ describe("spreadsheet view", () => {
     await vi.waitFor(() => expect(root.querySelector('tr[data-row="70"]')).not.toBeNull());
     expect(root.querySelector('tr[data-row="1"]')).toBeNull();
     expect(root.querySelector("tr.spacer")).not.toBeNull();
+  });
+});
+
+const btn = (id: string) => tid<HTMLButtonElement>(id);
+const tabNames = () => [...tid("sheet-tabs").querySelectorAll("button")].map((b) => b.textContent);
+const head = (letter: string) => [...root.querySelectorAll<HTMLElement>("thead th")].find((th) => th.textContent === letter)!;
+const rowHead = (row: number) => root.querySelector<HTMLElement>(`tr[data-row="${row}"] th.row-head`)!;
+const up = () => window.dispatchEvent(new MouseEvent("mouseup"));
+
+describe("editing while cells load", () => {
+  it("keeps the open editor and its focus when a block of rows arrives", async () => {
+    await mount();
+    await ready();
+    const nameBox = tid<HTMLInputElement>("sheet-name-box");
+    nameBox.value = "C250";
+    key(nameBox, "Enter");
+    key(grid(), "F2");
+    const editor = tid<HTMLInputElement>("sheet-editor");
+    editor.value = "遠";
+    let blurred = false;
+    editor.addEventListener("blur", () => (blurred = true));
+    const loaded = view().dataset.loaded;
+    await vi.waitFor(() => expect(view().dataset.loaded).not.toBe(loaded));
+    expect(blurred).toBe(false);
+    expect(document.activeElement).toBe(editor);
+    expect(view().dataset.editing).toBe("C250");
+    expect(server.edits).toHaveLength(0);
+  });
+});
+
+describe("sheet management", () => {
+  it("adds, copies, moves and deletes sheets", async () => {
+    await mount();
+    await ready();
+    btn("sheet-add").click();
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "add_sheet", params: { title: "工作表1", index: 1 } }]);
+    expect(tabNames()).toEqual(["資料", "工作表1", "第二頁"]);
+    expect(view().dataset.sheet).toBe("1");
+
+    // Undo removes the shown sheet: the nearest visible one before it is shown.
+    btn("sheet-undo").click();
+    await idle(0);
+    expect(view().dataset.sheet).toBe("0");
+    await vi.waitFor(() => expect(td("A1").textContent).toBe("名稱"));
+
+    btn("sheet-menu-button").click();
+    btn("sheet-menu-copy").click();
+    await idle(1);
+    expect(server.edits[1]).toEqual([{ op: "copy_sheet", params: { sheet: 0, title: "資料 (2)" } }]);
+    expect(view().dataset.sheet).toBe("1");
+    expect(tabNames()).toEqual(["資料", "資料 (2)", "第二頁"]);
+
+    // Moving right steps over the hidden sheet at index 2 and follows the sheet.
+    btn("sheet-menu-button").click();
+    btn("sheet-menu-right").click();
+    await idle(2);
+    expect(server.edits[2]).toEqual([{ op: "move_sheet", params: { sheet: 1, index: 3 } }]);
+    expect(tabNames()).toEqual(["資料", "第二頁", "資料 (2)"]);
+    expect(view().dataset.sheet).toBe("3");
+    btn("sheet-menu-button").click();
+    expect(btn("sheet-menu-right").disabled).toBe(true);
+    expect(btn("sheet-menu-left").disabled).toBe(false);
+    btn("sheet-menu-delete").click();
+    await idle(3);
+    expect(server.edits[3]).toEqual([{ op: "delete_sheet", params: { sheet: 3 } }]);
+    expect(tabNames()).toEqual(["資料", "第二頁"]);
+    expect(view().dataset.sheet).toBe("2");
+    expect(btn("sheet-undo").title).toBe("復原：刪除工作表");
+
+    // Undoing the move elsewhere keeps showing the same sheet by name.
+    btn("sheet-undo").click();
+    await idle(2);
+    tid("sheet-tab-3").click();
+    btn("sheet-undo").click();
+    await idle(1);
+    expect(view().dataset.sheet).toBe("1");
+    expect(tid("sheet-tab-1").textContent).toBe("資料 (2)");
+  });
+
+  it("keeps the last visible sheet", async () => {
+    await mount("xlsx", defaultSheets().slice(0, 2));
+    await ready();
+    btn("sheet-menu-button").click();
+    expect(btn("sheet-menu-delete").disabled).toBe(true);
+    expect(btn("sheet-menu-left").disabled).toBe(true);
+    expect(btn("sheet-menu-right").disabled).toBe(true);
+  });
+
+  it("renames a sheet in its tab", async () => {
+    await mount();
+    await ready();
+    mouse(tid("sheet-tab-2"), "dblclick");
+    const input = () => tid<HTMLInputElement>("sheet-rename");
+    expect(input().value).toBe("第二頁");
+    input().value = "資料";
+    key(input(), "Enter");
+    expect(tid("notice").textContent).toContain("已有名為「資料」的工作表");
+    key(input(), "Enter", { isComposing: true });
+    key(input(), "Escape");
+    expect(root.querySelector('[data-testid="sheet-rename"]')).toBeNull();
+    expect(server.edits).toHaveLength(0);
+
+    btn("sheet-menu-button").click();
+    btn("sheet-menu-rename").click();
+    expect(input().value).toBe("資料");
+    input().value = " 庫存 ";
+    key(input(), "Enter");
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "rename_sheet", params: { sheet: 0, title: "庫存" } }]);
+    expect(tabNames()).toEqual(["庫存", "第二頁"]);
+    btn("sheet-undo").click();
+    await idle(0);
+    expect(tabNames()).toEqual(["資料", "第二頁"]);
+
+    // Leaving the box keeps an unusable name out and submits a usable one.
+    mouse(tid("sheet-tab-0"), "dblclick");
+    input().value = "a/b";
+    input().dispatchEvent(new Event("blur"));
+    expect(tabNames()).toEqual(["資料", "第二頁"]);
+    mouse(tid("sheet-tab-0"), "dblclick");
+    input().value = "新名";
+    input().dispatchEvent(new Event("blur"));
+    await idle(1);
+    expect(tabNames()).toEqual(["新名", "第二頁"]);
+  });
+
+  it("opens the menu with a right click, moves in it with arrows and closes it", async () => {
+    await mount();
+    await ready();
+    mouse(tid("sheet-tab-2"), "contextmenu", { clientX: 30, clientY: 40 });
+    expect(view().dataset.sheet).toBe("2");
+    expect(tid("sheet-menu").style.left).toBe("30px");
+    expect(document.activeElement).toBe(tid("sheet-menu-add"));
+    key(tid("sheet-menu"), "ArrowDown");
+    expect(document.activeElement).toBe(tid("sheet-menu-rename"));
+    key(tid("sheet-menu"), "ArrowUp");
+    key(tid("sheet-menu"), "ArrowUp");
+    expect(document.activeElement).toBe(tid("sheet-menu-delete"));
+    key(tid("sheet-menu"), "x");
+    key(tid("sheet-menu"), "Escape");
+    expect(root.querySelector('[data-testid="sheet-menu"]')).toBeNull();
+    expect(document.activeElement).toBe(tid("sheet-menu-button"));
+    btn("sheet-menu-button").click();
+    mouse(tid("sheet-menu-add"), "mousedown");
+    expect(tid("sheet-menu")).toBeTruthy();
+    mouse(td("A1"), "mousedown");
+    expect(root.querySelector('[data-testid="sheet-menu"]')).toBeNull();
+  });
+});
+
+describe("rows, columns and formatting", () => {
+  it("selects whole columns and rows from the headers", async () => {
+    await mount();
+    await ready();
+    mouse(head("B"), "mousedown");
+    expect(view().dataset.selection).toBe("B:B");
+    expect(view().dataset.active).toBe("B1");
+    mouse(head("C"), "mouseover");
+    expect(view().dataset.selection).toBe("B:C");
+    mouse(td("D5"), "mouseover");
+    expect(view().dataset.selection).toBe("B:D");
+    mouse(rowHead(4), "mouseover");
+    expect(view().dataset.selection).toBe("B:D");
+    up();
+    expect(td("C25").classList.contains("selected")).toBe(true);
+    key(grid(), "ArrowLeft", { shiftKey: true });
+    expect(view().dataset.selection).toBe("B:C");
+    mouse(head("A"), "mousedown", { shiftKey: true });
+    up();
+    expect(view().dataset.selection).toBe("A:B");
+
+    mouse(rowHead(2), "mousedown");
+    mouse(rowHead(3), "mouseover");
+    up();
+    expect(view().dataset.selection).toBe("2:3");
+    expect(tid<HTMLInputElement>("sheet-name-box").value).toBe("2:3");
+    // Whole rows are cleared within the used range.
+    key(grid(), "Delete");
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "clear_range", params: { sheet: 0, range: "A2:C3" } }]);
+
+    mouse(root.querySelector<HTMLElement>("th.corner")!, "mousedown");
+    expect(view().dataset.selection).toBe("A1:C1");
+    const nameBox = tid<HTMLInputElement>("sheet-name-box");
+    nameBox.value = "c:b";
+    key(nameBox, "Enter");
+    expect(view().dataset.selection).toBe("B:C");
+    key(grid(), "ArrowDown");
+    expect(view().dataset.selection).toBe("B2");
+    key(grid(), "a", { ctrlKey: true });
+    expect(view().dataset.selection).toBe("A1:C1");
+  });
+
+  it("applies and shows formatting", async () => {
+    await mount();
+    await ready();
+    expect(btn("sheet-bold").getAttribute("aria-pressed")).toBe("true");
+    mouse(td("B1"), "mousedown");
+    expect(btn("sheet-bold").getAttribute("aria-pressed")).toBe("false");
+    mouse(td("B2"), "mousedown", { shiftKey: true });
+    btn("sheet-bold").click();
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "set_font", params: { sheet: 0, range: "B1:B2", bold: true } }]);
+    await vi.waitFor(() => expect(td("B1").classList.contains("bold")).toBe(true));
+    expect(btn("sheet-bold").getAttribute("aria-pressed")).toBe("true");
+    key(grid(), "b", { ctrlKey: true });
+    await idle(2);
+    expect(server.edits[1]![0]!.params.bold).toBe(false);
+    key(grid(), "i", { ctrlKey: true });
+    await idle(3);
+    await vi.waitFor(() => expect(td("B2").classList.contains("italic")).toBe(true));
+
+    // An empty cell shows its fill too.
+    mouse(td("E9"), "mousedown");
+    tid<HTMLInputElement>("sheet-fill-color").value = "#00ff00";
+    tid("sheet-fill-color").dispatchEvent(new Event("change"));
+    await idle(4);
+    expect(server.edits[3]).toEqual([{ op: "set_fill", params: { sheet: 0, range: "E9", color: "00FF00" } }]);
+    await vi.waitFor(() => expect(td("E9").style.background).toContain("rgb(0, 255, 0)"));
+    key(grid(), "Delete");
+    expect(server.edits).toHaveLength(4);
+    btn("sheet-fill-none").click();
+    await idle(5);
+    await vi.waitFor(() => expect(td("E9").style.background).toBe(""));
+    btn("sheet-fill").click();
+    await idle(6);
+
+    mouse(td("B1"), "mousedown");
+    btn("sheet-align-center").click();
+    await idle(7);
+    await vi.waitFor(() => expect(td("B1").style.textAlign).toBe("center"));
+    expect(btn("sheet-align-center").getAttribute("aria-pressed")).toBe("true");
+    btn("sheet-align-center").click();
+    await idle(8);
+    expect(server.edits[7]).toEqual([{ op: "set_alignment", params: { sheet: 0, range: "B1", horizontal: "general" } }]);
+
+    const select = tid<HTMLSelectElement>("sheet-number-format");
+    select.value = "0.00%";
+    select.dispatchEvent(new Event("change"));
+    await idle(9);
+    await vi.waitFor(() => expect(td("B1").textContent).toBe("300.00%"));
+    expect(select.value).toBe("0.00%");
+  });
+
+  it("shows a number format the toolbar does not offer", async () => {
+    const sheets = defaultSheets();
+    sheets[0]!.styles = new Map([["B1", { number_format: "0.000" }]]);
+    await mount("xlsx", sheets);
+    await ready();
+    mouse(td("B1"), "mousedown");
+    const select = tid<HTMLSelectElement>("sheet-number-format");
+    expect(select.selectedOptions[0]!.textContent).toBe("其他 (0.000)");
+    mouse(td("B2"), "mousedown");
+    expect(select.value).toBe("General");
+    expect([...select.options].some((o) => o.textContent!.startsWith("其他"))).toBe(false);
+  });
+
+  it("writes a cell still being edited together with the formatting", async () => {
+    await mount();
+    await ready();
+    mouse(td("D1"), "mousedown");
+    key(grid(), "8");
+    mouse(btn("sheet-bold"), "mousedown");
+    btn("sheet-bold").click();
+    await idle(1);
+    expect(server.edits[0]).toEqual([
+      { op: "set_cell", params: { sheet: 0, cell: "D1", value: 8 } },
+      { op: "set_font", params: { sheet: 0, range: "D1", bold: true } },
+    ]);
+    expect(view().dataset.editing).toBeUndefined();
+    const bar = tid<HTMLInputElement>("sheet-formula");
+    bar.dispatchEvent(new Event("focus"));
+    bar.value = "9";
+    btn("sheet-italic").click();
+    await idle(2);
+    expect(server.edits[1]![0]).toEqual({ op: "set_cell", params: { sheet: 0, cell: "D1", value: 9 } });
+  });
+
+  it("resizes columns by dragging the header border", async () => {
+    await mount();
+    await ready();
+    const grip = (col: number) => root.querySelector<HTMLElement>(`[data-resize="${col}"]`)!;
+    const move = (x: number) => window.dispatchEvent(new MouseEvent("mousemove", { clientX: x }));
+    const width = (col: number) => root.querySelector<HTMLElement>(`colgroup col:nth-child(${col + 1})`)!.style.width;
+    mouse(grip(2), "mousedown", { clientX: 100 });
+    move(136);
+    expect(width(2)).toBe("100px");
+    up();
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "set_column_width", params: { sheet: 0, column: "B", width: 13.57 } }]);
+    expect(width(2)).toBe("100px");
+    // No movement: nothing is sent. The width has a lower limit.
+    mouse(grip(2), "mousedown", { clientX: 100 });
+    up();
+    expect(server.edits).toHaveLength(1);
+    mouse(head("B"), "mousedown");
+    mouse(head("C"), "mouseover");
+    up();
+    mouse(grip(3), "mousedown", { clientX: 100 });
+    move(-900);
+    expect(width(3)).toBe("24px");
+    up();
+    await idle(2);
+    expect(server.edits[1]!.map((o) => o.params.column)).toEqual(["B", "C"]);
+    expect(tid("sheet-undo").title).toBe("復原：調整欄寬");
+    expect([width(2), width(3)]).toEqual(["24px", "24px"]);
+  });
+
+  it("offers no editing tools for read-only formats", async () => {
+    await mount("csv", [{ name: "Sheet1", cells: new Map<string, Value>([["B3", 7]]) }]);
+    await vi.waitFor(() => expect(td("B3").textContent).toBe("7"));
+    expect(tid("sheet-format-bar").hidden).toBe(true);
+    expect(btn("sheet-add").parentElement!.hidden).toBe(true);
+    expect(root.querySelector("[data-resize]")).toBeNull();
+    mouse(tid("sheet-tab-0"), "dblclick");
+    mouse(tid("sheet-tab-0"), "contextmenu");
+    key(grid(), "b", { ctrlKey: true });
+    btn("sheet-add").click();
+    expect(root.querySelector('[data-testid="sheet-rename"], [data-testid="sheet-menu"]')).toBeNull();
+    expect(server.edits).toHaveLength(0);
+    mouse(head("B"), "mousedown");
+    expect(view().dataset.selection).toBe("B:B");
   });
 });

@@ -157,6 +157,7 @@ def test_cells_default_window(client: TestClient) -> None:
         "bold": False,
         "italic": False,
         "fill_color": None,
+        "horizontal": None,
     }
     # No cached value in the generated file: calculated by the built-in engine.
     average = by["E2"]
@@ -363,3 +364,112 @@ def test_engine_failure_keeps_cached_values(
     monkeypatch.setattr(XlsxDocument, "calculate", boom)
     by = {c["coordinate"]: c for c in sheet_cells(path, "xlsx").cells}
     assert (by["E2"]["formula"], by["E2"]["value"]) == ("=AVERAGE(C2:C4)", None)
+
+
+# -- formatting, sheet names and shared column widths (T113b) ---------------------------
+
+
+def _edit(client: TestClient, doc_id: str, *operations: tuple[str, dict[str, Any]]) -> None:
+    body = {"operations": [{"op": op, "params": params} for op, params in operations]}
+    response = client.post(f"/docs/{doc_id}/edit", json=body)
+    assert response.status_code == 200, response.text
+
+
+def _cells(client: TestClient, doc_id: str, **params: Any) -> dict[str, dict[str, Any]]:
+    body = _get(client, f"/docs/{doc_id}/cells", **params)
+    return {c["coordinate"]: c for c in body["cells"]}
+
+
+def test_cells_styles_include_formatted_empty_cells(client: TestClient) -> None:
+    doc_id = _upload(client, "styled.xlsx", _styled_xlsx())
+    _edit(
+        client,
+        doc_id,
+        ("set_fill", {"range": "F7", "color": "00FF00"}),
+        ("set_alignment", {"range": "A1", "horizontal": "center"}),
+    )
+    assert "F7" not in _cells(client, doc_id)
+    cells = _cells(client, doc_id, styles="true")
+    assert (cells["F7"]["type"], cells["F7"]["value"]) == ("blank", None)
+    assert cells["F7"]["fill_color"] == "FF00FF00"
+    assert cells["A1"]["horizontal"] == "center"
+    assert cells["B2"]["horizontal"] is None
+    assert "B6" not in cells  # covered by the merge A6:B6
+
+
+def test_cells_styles_of_formats_without_styles(client: TestClient) -> None:
+    for name, data in (("t.csv", make_csv()), ("t.ods", make_odf("ods", ODS_BODY))):
+        doc_id = _upload(client, name, data)
+        assert _cells(client, doc_id, styles="true") == _cells(client, doc_id)
+
+
+@pytest.mark.parametrize(
+    ("title", "written"),
+    [
+        ("正常", "正常"),
+        ("a b", "'a b'"),
+        ("2026", "'2026'"),
+        ("a'b", "'a''b'"),
+        ("AB12", "'AB12'"),
+        ("R1C1", "'R1C1'"),
+    ],
+)
+def test_renamed_sheet_is_quoted_in_formulas(client: TestClient, title: str, written: str) -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Src"
+    ws["A1"] = 5
+    wb.create_sheet("Two")["A1"] = "=Src!A1*2"
+    buf = io.BytesIO()
+    wb.save(buf)
+    doc_id = _upload(client, "ref.xlsx", buf.getvalue())
+    _edit(client, doc_id, ("rename_sheet", {"sheet": 0, "title": title}))
+    cell = _cells(client, doc_id, sheet="Two")["A1"]
+    assert (cell["formula"], cell["value"]) == (f"={written}!A1*2", 10)
+    # The quoted reference is found again by the next rename.
+    _edit(client, doc_id, ("rename_sheet", {"sheet": 0, "title": "End"}))
+    assert _cells(client, doc_id, sheet="Two")["A1"]["formula"] == "=End!A1*2"
+
+
+def _shared_columns_xlsx(last: int = 4) -> bytes:
+    """A workbook whose columns B.. share one ``<col min max>`` entry, as Excel writes them."""
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws["A1"] = 1
+    dim = ws.column_dimensions["B"]
+    dim.width, dim.min, dim.max = 20, 2, last
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _spans(data: bytes) -> list[tuple[int, int, float, bool]]:
+    ws = load_workbook(io.BytesIO(data)).active
+    assert ws is not None
+    dims = sorted(ws.column_dimensions.values(), key=lambda d: d.min or 0)
+    return [(d.min or 0, d.max or 0, d.width, bool(d.hidden)) for d in dims]
+
+
+def test_column_width_splits_a_shared_entry(client: TestClient) -> None:
+    doc_id = _upload(client, "cols.xlsx", _shared_columns_xlsx())
+    (sheet,) = _get(client, f"/docs/{doc_id}/sheets")["sheets"]
+    assert sheet["column_widths"] == {"B": 20.0, "C": 20.0, "D": 20.0}
+    _edit(client, doc_id, ("set_column_width", {"column": "C", "width": 40}))
+    (sheet,) = _get(client, f"/docs/{doc_id}/sheets")["sheets"]
+    assert sheet["column_widths"] == {"B": 20.0, "C": 40.0, "D": 20.0}
+    # No overlapping <col> elements (Excel would report a corrupt file).
+    saved = client.get(f"/docs/{doc_id}/download").content
+    assert _spans(saved) == [(2, 2, 20, False), (3, 3, 40, False), (4, 4, 20, False)]
+
+
+def test_hiding_columns_splits_a_shared_entry(client: TestClient) -> None:
+    doc_id = _upload(client, "cols.xlsx", _shared_columns_xlsx(last=16_384))
+    (sheet,) = _get(client, f"/docs/{doc_id}/sheets")["sheets"]
+    assert len(sheet["column_widths"]) == 255  # B..IV, not all 16,383 columns
+    _edit(client, doc_id, ("set_hidden", {"cols": ["B", "B"]}))
+    (sheet,) = _get(client, f"/docs/{doc_id}/sheets")["sheets"]
+    assert sheet["hidden_columns"] == ["B"]
+    saved = client.get(f"/docs/{doc_id}/download").content
+    assert _spans(saved) == [(2, 2, 20, True), (3, 16_384, 20, False)]

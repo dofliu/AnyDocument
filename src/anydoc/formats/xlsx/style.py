@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from copy import copy
 from typing import Any, cast
 
 from openpyxl.cell.cell import Cell
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
+from openpyxl.worksheet.dimensions import ColumnDimension
 from openpyxl.worksheet.worksheet import Worksheet
 
 NUMBER_FORMATS: dict[str, str] = {
@@ -45,6 +47,8 @@ BORDER_STYLES = frozenset(
         "slantDashDot",
     }
 )
+MAX_EXPANDED_COLUMN = 256
+"""Shared column widths are reported per column up to here (or the last used column)."""
 _SIDES = ("left", "right", "top", "bottom")
 _HALIGN = frozenset({"general", "left", "center", "right", "fill", "justify", "centerContinuous"})
 _VALIGN = frozenset({"top", "center", "bottom", "justify", "distributed"})
@@ -242,12 +246,36 @@ def set_border(
     return len(cells)
 
 
+def _own_column(ws: Worksheet, index: int) -> ColumnDimension:
+    """Return the dimension of exactly column ``index``, splitting a shared one.
+
+    Files store equal neighbouring columns as one ``<col min max>`` entry, which
+    openpyxl keeps under its first letter. Adding an entry inside such a span would
+    write overlapping ``<col>`` elements (a corrupt file for Excel), so the span is
+    divided into the part before, the column itself and the part after.
+    """
+    dims = ws.column_dimensions
+    for key, dim in list(dims.items()):
+        first = dim.min or column_index_from_string(key)
+        last = dim.max or first
+        if not first <= index <= last or first == last:
+            continue
+        del dims[key]
+        for lo, hi in ((first, index - 1), (index, index), (index + 1, last)):
+            if lo <= hi:
+                part = copy(dim)
+                part.index, part.min, part.max = get_column_letter(lo), lo, hi
+                dims[part.index] = part
+        break
+    return dims[get_column_letter(index)]
+
+
 def set_column_width(ws: Worksheet, column: str | int, width: float) -> None:
     """Set a column width in characters (letter or 1-based index)."""
     if width < 0 or width > 255:
         raise ValueError("Column width must be within 0..255")
-    letter = get_column_letter(column) if isinstance(column, int) else column.upper()
-    ws.column_dimensions[letter].width = width
+    index = column if isinstance(column, int) else column_index_from_string(column.upper())
+    _own_column(ws, index).width = width
 
 
 def set_row_height(ws: Worksheet, row: int, height: float) -> None:
@@ -272,7 +300,7 @@ def auto_fit_columns(
         if best:
             letter = get_column_letter(cast(int, col[0].column))
             widths[letter] = round(min(max(best, min_width), max_width), 1)
-            ws.column_dimensions[letter].width = widths[letter]
+            _own_column(ws, cast(int, col[0].column)).width = widths[letter]
     return widths
 
 
@@ -306,7 +334,7 @@ def set_hidden(
         if c2 < c1:
             raise ValueError(f"Invalid column span: {cols}")
         for c in range(c1, c2 + 1):
-            ws.column_dimensions[get_column_letter(c)].hidden = hidden
+            _own_column(ws, c).hidden = hidden
 
 
 def set_sheet_state(ws: Worksheet, state: str) -> None:
@@ -346,12 +374,27 @@ def describe_cell(ws: Worksheet, coordinate: str) -> dict[str, Any]:
     }
 
 
+def _column_widths(ws: Worksheet) -> dict[str, float]:
+    """Width of every column with an explicit one; shared entries are expanded.
+
+    A span may reach the last column of the sheet, so columns beyond both the used
+    range and :data:`MAX_EXPANDED_COLUMN` are only reported by the span's first letter.
+    """
+    limit = max(ws.max_column, MAX_EXPANDED_COLUMN)
+    widths: dict[int, float] = {}
+    for key, dim in ws.column_dimensions.items():
+        if dim.width is None:
+            continue
+        first = dim.min or column_index_from_string(key)
+        for index in range(first, max(first, min(dim.max or first, limit)) + 1):
+            widths[index] = dim.width
+    return {get_column_letter(i): widths[i] for i in sorted(widths)}
+
+
 def describe_layout(ws: Worksheet) -> dict[str, Any]:
     """Return widths, heights, hidden rows/columns, freeze pane and sheet state."""
     return {
-        "column_widths": {
-            k: d.width for k, d in sorted(ws.column_dimensions.items()) if d.width is not None
-        },
+        "column_widths": _column_widths(ws),
         "row_heights": {
             k: d.height for k, d in sorted(ws.row_dimensions.items()) if d.height is not None
         },

@@ -25,6 +25,7 @@ import anydoc
 from anydoc.core.errors import AnyDocError, OperationNotSupportedError
 from anydoc.core.model import Document
 from anydoc.formats.csv import CsvDocument
+from anydoc.formats.xlsx import XlsxDocument
 
 __all__ = [
     "DEFAULT_WINDOW_COLUMNS",
@@ -245,14 +246,19 @@ def _cell_dict(cell: Any) -> dict[str, Any]:
         "type": cell.type,
         "formula": cell.formula,
     }
-    for key in ("number_format", "bold", "italic", "fill_color"):
+    for key in ("number_format", "bold", "italic", "fill_color", "horizontal"):
         if hasattr(cell, key):
             out[key] = getattr(cell, key)
     return out
 
 
 def sheet_cells(
-    path: Path, format_id: str, sheet: str | int | None = None, cell_range: str | None = None
+    path: Path,
+    format_id: str,
+    sheet: str | int | None = None,
+    cell_range: str | None = None,
+    *,
+    styles: bool = False,
 ) -> CellWindow:
     """Return the non-empty cells of ``cell_range`` (default ``A1:Z100``) on one sheet.
 
@@ -260,9 +266,11 @@ def sheet_cells(
     has ``coordinate``, ``row``, ``column`` (1-based), ``value`` (JSON-safe: dates as
     ISO text), ``type`` (``string``/``number``/``boolean``/``date``/``formula``/``error``)
     and ``formula`` (the expression with a leading ``=`` for formula cells, else
-    ``None``); XLSX/XLS cells also carry ``number_format``, ``bold``, ``italic`` and
-    ``fill_color``. A formula's ``value`` is its cached result; formulas without one
-    (e.g. just written through the edit API) are calculated with the built-in engine.
+    ``None``); XLSX/XLS cells also carry ``number_format``, ``bold``, ``italic``,
+    ``fill_color`` and ``horizontal`` (alignment). ``styles`` also returns the empty
+    cells that have formatting (XLSX/XLS), with type ``blank``. A formula's ``value`` is
+    its cached result; formulas without one (e.g. just written through the edit API) are
+    calculated with the built-in engine.
 
     Raises:
         SheetNotFoundError: if the sheet does not exist.
@@ -296,7 +304,13 @@ def sheet_cells(
                         }
                     )
             return CellWindow(index, name, window, cells)
-        found = [c for c in doc.cells(index) if inside(c.row, c.column)]  # type: ignore[attr-defined]
+        options = {"include_blank": True} if styles and isinstance(doc, XlsxDocument) else {}
+
+        def read() -> list[Any]:
+            listed = doc.cells(index, **options)  # type: ignore[attr-defined]
+            return [c for c in listed if inside(c.row, c.column)]
+
+        found = read()
         calculate = getattr(doc, "calculate", None)
         if calculate is not None and any(c.type == "formula" and c.value is None for c in found):
             try:
@@ -304,5 +318,5 @@ def sheet_cells(
             except Exception:  # noqa: BLE001 - keep cached values if the engine fails
                 pass
             else:
-                found = [c for c in doc.cells(index) if inside(c.row, c.column)]  # type: ignore[attr-defined]
+                found = read()
         return CellWindow(index, name, window, [_cell_dict(c) for c in found])

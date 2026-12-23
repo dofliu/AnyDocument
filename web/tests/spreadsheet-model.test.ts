@@ -1,32 +1,42 @@
 import { describe, expect, it } from "vitest";
-import type { CellData } from "../src/api";
+import type { CellData, SheetInfo } from "../src/api";
 import {
+  alignmentOf,
   alignsRight,
   blockOf,
   blockRange,
   cellName,
   clearOperation,
+  columnChars,
   columnIndex,
   columnLetter,
   columnPx,
+  columnWidthOperations,
+  copySheetName,
   DEFAULT_COLUMN_PX,
   displayText,
   editText,
   fillCss,
   formatNumber,
+  formatOperation,
   gridExtent,
   inRange,
   MAX_COLUMN_PX,
   MAX_GRID_COLUMNS,
   MAX_ROW,
+  movedSheetIndex,
   moveSelection,
+  newSheetName,
   parseCellName,
   parseInput,
   parseRange,
+  parseSelection,
   rangeName,
   rangeOf,
   rangeSize,
   selectCell,
+  selectSpan,
+  sheetNameError,
   visibleRows,
   visibleSheets,
   writeOperation,
@@ -222,5 +232,102 @@ describe("edit operations", () => {
     const sheet = (index: number, state: string) => ({ index, name: `S${index}`, state, dimensions: null, rows: 0, columns: 0 });
     expect(visibleSheets([sheet(0, "visible"), sheet(1, "hidden"), sheet(2, "visible")]).map((s) => s.index)).toEqual([0, 2]);
     expect(visibleSheets([sheet(0, "hidden")]).map((s) => s.index)).toEqual([0]);
+  });
+});
+
+describe("whole rows and columns", () => {
+  it("names and parses spans", () => {
+    expect(rangeName(rangeOf(selectSpan("cols", 4, 2)))).toBe("B:D");
+    expect(rangeName(rangeOf(selectSpan("rows", 3)))).toBe("3:3");
+    expect(parseSelection("$b:D")).toEqual(selectSpan("cols", 2, 4));
+    expect(parseSelection(" 2 : 4 ")).toEqual(selectSpan("rows", 2, 4));
+    expect(parseSelection("A1:B2")).toEqual({ anchor: { row: 1, col: 1 }, focus: { row: 2, col: 2 } });
+    for (const bad of ["0:4", "1:1048577", "A:XFE", "A:3", ""]) expect(parseSelection(bad)).toBeNull();
+  });
+
+  it("extends spans along their own axis and collapses on a plain move", () => {
+    const cols = selectSpan("cols", 2);
+    expect(moveSelection(cols, 1, 0, true, 100, 26)).toEqual(cols);
+    expect(moveSelection(cols, 0, -5, true, 100, 26)).toEqual(selectSpan("cols", 2, 1));
+    expect(moveSelection(selectSpan("rows", 9), 1, 3, true, 100, 26)).toEqual(selectSpan("rows", 9, 10));
+    expect(moveSelection(cols, 1, 0, false, 100, 26)).toEqual(selectCell({ row: 2, col: 2 }));
+  });
+
+  it("cuts clearing to the used range and ignores formatting-only cells", () => {
+    const used = { rows: 5, columns: 3 };
+    const clear = (s: ReturnType<typeof selectSpan>) => clearOperation(0, rangeOf(s), new Map(), used);
+    expect(clear(selectSpan("cols", 2, 9))?.params?.range).toBe("B1:C5");
+    expect(clear(selectSpan("rows", 4, 8))?.params?.range).toBe("A4:C5");
+    expect(clear(selectSpan("cols", 4))).toBeNull();
+    expect(clearOperation(0, rangeOf(selectSpan("rows", 1)), new Map())).toBeNull();
+    const blank = new Map([["A1", cell("A1", null, { type: "blank" })]]);
+    expect(clearOperation(0, parseRange("A1")!, blank)).toBeNull();
+  });
+});
+
+describe("sheets", () => {
+  const sheet = (index: number, name: string, state = "visible"): SheetInfo => ({ index, name, state, dimensions: null, rows: 0, columns: 0 });
+  const sheets = [sheet(0, "資料"), sheet(1, "Hidden", "hidden"), sheet(2, "工作表1")];
+
+  it("checks names like the server", () => {
+    expect(sheetNameError("新的", sheets)).toBeNull();
+    expect(sheetNameError("資料", sheets, 0)).toBeNull();
+    expect(sheetNameError("  ", sheets)).toContain("不可空白");
+    expect(sheetNameError("字".repeat(31), sheets)).toBeNull();
+    expect(sheetNameError("字".repeat(32), sheets)).toContain("31");
+    for (const bad of ["a[b", "a]b", "a:b", "a*b", "a?b", "a/b", "a\\b"]) expect(sheetNameError(bad, sheets)).toContain("不可包含");
+    expect(sheetNameError("'a", sheets)).toContain("單引號");
+    expect(sheetNameError("HIDDEN", sheets)).toContain("已有");
+  });
+
+  it("finds free names", () => {
+    expect(newSheetName(sheets)).toBe("工作表2");
+    expect(copySheetName("資料", sheets)).toBe("資料 (2)");
+    expect(copySheetName("資料", [...sheets, sheet(3, "資料 (2)")])).toBe("資料 (3)");
+    expect(copySheetName("長".repeat(31), sheets)).toBe(`${"長".repeat(27)} (2)`);
+  });
+
+  it("steps over hidden sheets when moving", () => {
+    expect(movedSheetIndex(sheets, 0, 1)).toBe(2);
+    expect(movedSheetIndex(sheets, 2, -1)).toBe(0);
+    expect(movedSheetIndex(sheets, 0, -1)).toBeNull();
+    expect(movedSheetIndex(sheets, 2, 1)).toBeNull();
+    expect(movedSheetIndex(sheets, 1, 1)).toBeNull();
+  });
+});
+
+describe("formatting", () => {
+  it("builds the edit operations", () => {
+    const range = parseRange("B2:C3")!;
+    expect(formatOperation(1, range, { kind: "bold", on: true })).toEqual({ op: "set_font", params: { sheet: 1, range: "B2:C3", bold: true } });
+    expect(formatOperation(0, range, { kind: "italic", on: false }).params!.italic).toBe(false);
+    expect(formatOperation(0, range, { kind: "fill", color: "#ffcc00" }).params!.color).toBe("FFCC00");
+    expect(formatOperation(0, range, { kind: "fill", color: null }).params!.color).toBeNull();
+    expect(formatOperation(0, range, { kind: "align", align: "right" }).params!.horizontal).toBe("right");
+    expect(formatOperation(0, range, { kind: "align", align: null }).params!.horizontal).toBe("general");
+    expect(formatOperation(0, range, { kind: "number", code: "0%" })).toEqual({ op: "set_number_format", params: { sheet: 0, range: "B2:C3", format: "0%" } });
+  });
+
+  it("honours explicit alignment and currency formats", () => {
+    expect(alignsRight(cell("A1", 5, { horizontal: "left" }))).toBe(false);
+    expect(alignsRight(cell("A1", "x", { horizontal: "right" }))).toBe(true);
+    expect(alignmentOf(cell("A1", 5, { horizontal: "general" }))).toBeNull();
+    expect(alignsRight(cell("A1", 5, { horizontal: "general" }))).toBe(true);
+    expect(formatNumber(-1234.5, '"$"#,##0.00')).toBe("-$1,234.50");
+    expect(formatNumber(-0.001, "0.00")).toBe("0.00");
+    expect(formatNumber(-0.5, "0%")).toBe("-50%");
+  });
+
+  it("converts and applies column widths", () => {
+    for (const px of [24, 64, 100, 333]) expect(columnPx(columnChars(px))).toBe(px);
+    const columns = (s: Parameters<typeof columnWidthOperations>[3], col: number) =>
+      columnWidthOperations(0, col, 75, s).map((o) => o.params!.column);
+    expect(columnWidthOperations(2, 2, 75, selectCell({ row: 1, col: 1 }))).toEqual([
+      { op: "set_column_width", params: { sheet: 2, column: "B", width: 10 } },
+    ]);
+    expect(columns(selectSpan("cols", 2, 4), 3)).toEqual(["B", "C", "D"]);
+    expect(columns(selectSpan("cols", 2, 4), 5)).toEqual(["E"]);
+    expect(columns(selectSpan("cols", 1, 101), 5)).toEqual(["E"]); // more than one request may carry
+    expect(columns(selectSpan("rows", 2, 4), 3)).toEqual(["C"]);
   });
 });

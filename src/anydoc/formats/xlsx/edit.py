@@ -24,6 +24,21 @@ def get_sheet(wb: Workbook, sheet: int | str) -> Worksheet:
     return cast(Worksheet, ws)
 
 
+_PLAIN_TITLE = re.compile(r"[^\W\d][\w.]*")
+_CELL_LIKE = re.compile(r"[A-Za-z]{1,3}\d+|[Rr]\d*[Cc]\d*|[Rr]|[Cc]")
+
+
+def sheet_ref(title: str) -> str:
+    """Return ``title`` as it is written before ``!`` in a formula, quoted when needed.
+
+    Names that start with a digit, contain spaces or symbols, or look like a cell
+    reference (``A1``, ``R1C1``) must be quoted; quotes inside the name are doubled.
+    """
+    if _PLAIN_TITLE.fullmatch(title) and not _CELL_LIKE.fullmatch(title):
+        return title
+    return "'" + title.replace("'", "''") + "'"
+
+
 def _pos(wb: Workbook, ws: Worksheet) -> int:
     return next(i for i, w in enumerate(wb.worksheets) if w is ws)
 
@@ -61,8 +76,9 @@ def rename_sheet(wb: Workbook, sheet: int | str, title: str) -> None:
     if old == title:
         return
     ws.title = title
-    new_ref = f"'{title}'!" if re.search(r"[^\w]", title) else f"{title}!"
-    pattern = re.compile(rf"(?:'{re.escape(old)}'|(?<![\w'.]){re.escape(old)})!")
+    new_ref = f"{sheet_ref(title)}!"
+    quoted = re.escape(old.replace("'", "''"))
+    pattern = re.compile(rf"(?:'{quoted}'|(?<![\w'.]){re.escape(old)})!")
     for other in wb.worksheets:
         for row in other.iter_rows():
             for cell in row:

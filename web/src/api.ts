@@ -193,14 +193,14 @@ export interface SheetList {
   sheets: SheetInfo[];
 }
 
-/** A non-empty cell (`GET /docs/{id}/cells`). */
+/** A cell with content or formatting (`GET /docs/{id}/cells`). */
 export interface CellData {
   coordinate: string;
   row: number;
   column: number;
   /** Value; for formulas the (cached or calculated) result; dates as ISO 8601 text. */
   value: string | number | boolean | null;
-  /** `string`, `number`, `boolean`, `date`, `formula` or `error`. */
+  /** `string`, `number`, `boolean`, `date`, `formula`, `error` or `blank` (formatting only). */
   type: string;
   /** Formula text with the leading `=`, or null. */
   formula: string | null;
@@ -209,6 +209,8 @@ export interface CellData {
   italic?: boolean;
   /** Solid fill as ARGB hex. */
   fill_color?: string | null;
+  /** Horizontal alignment (`left`, `center`, `right`, ...), when set. */
+  horizontal?: string | null;
 }
 
 /** The non-empty cells of a range (`GET /docs/{id}/cells`). */
@@ -369,9 +371,9 @@ export class ApiClient {
     return this.request<SheetList>("GET", `/docs/${encodeURIComponent(id)}/sheets`);
   }
 
-  /** `GET /docs/{id}/cells` — the non-empty cells of `range` (e.g. `A1:Z100`) on sheet `sheet`. */
+  /** `GET /docs/{id}/cells` — the non-empty or formatted cells of `range` (e.g. `A1:Z100`) on sheet `sheet`. */
   cells(id: string, sheet: number | string, range: string, signal?: AbortSignal): Promise<CellList> {
-    const query = new URLSearchParams({ sheet: String(sheet), range });
+    const query = new URLSearchParams({ sheet: String(sheet), range, styles: "true" });
     return this.request<CellList>("GET", `/docs/${encodeURIComponent(id)}/cells?${query.toString()}`, undefined, signal);
   }
 

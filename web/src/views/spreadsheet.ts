@@ -1,10 +1,11 @@
 /**
- * Spreadsheet view (T113a): a virtualised cell grid with column/row headers, sheet
- * tabs, a name box and formula bar, cell editing and undo/redo.
+ * Spreadsheet view (T113): a virtualised cell grid with column/row headers, sheet
+ * tabs (add, rename, copy, move, delete), a name box and formula bar, cell editing,
+ * a formatting toolbar, column resizing and undo/redo.
  *
  * Cells come from `GET /docs/{id}/cells` in blocks of rows; sheets from
- * `GET /docs/{id}/sheets`. Editing (XLSX only) sends `set_cell` / `clear_range`
- * through `POST /docs/{id}/edit`, after which the visible cells, the sheet list and
+ * `GET /docs/{id}/sheets`. Editing (XLSX only) sends operations such as `set_cell`,
+ * `set_font` or `add_sheet` through `POST /docs/{id}/edit`, after which the visible cells, the sheet list and
  * the version history are re-read. Other spreadsheet formats (XLS, ODS, CSV, TSV)
  * are shown read-only.
  */
@@ -13,6 +14,7 @@ import type { CellData, DocumentInfo, EditHistory, EditOperation, SheetInfo } fr
 import type { AppContext } from "../context";
 import { h } from "../dom";
 import {
+  alignmentOf,
   alignsRight,
   blockOf,
   blockRange,
@@ -21,23 +23,35 @@ import {
   clearOperation,
   columnLetter,
   columnPx,
+  columnWidthOperations,
+  copySheetName,
   displayText,
   editText,
   fillCss,
+  formatOperation,
   gridExtent,
   inRange,
+  MAX_COLUMN_PX,
   MAX_GRID_COLUMNS,
   MAX_ROW,
+  MIN_COLUMN_PX,
+  movedSheetIndex,
   moveSelection,
-  parseRange,
+  newSheetName,
+  NUMBER_FORMATS,
+  parseSelection,
   rangeName,
   rangeOf,
   ROW_HEIGHT,
   selectCell,
+  selectSpan,
+  sheetNameError,
   visibleRows,
   visibleSheets,
   writeOperation,
+  type Alignment,
   type CellPos,
+  type FormatChange,
   type SheetSelection,
 } from "../spreadsheet-model";
 import { describeError } from "./home";
@@ -52,10 +66,20 @@ const OPERATION_LABELS: Readonly<Record<string, string>> = {
   set_cell: "編輯儲存格",
   set_range: "寫入範圍",
   clear_range: "清除內容",
+  add_sheet: "新增工作表",
+  rename_sheet: "重新命名工作表",
+  copy_sheet: "複製工作表",
+  move_sheet: "移動工作表",
+  delete_sheet: "刪除工作表",
+  set_font: "字型樣式",
+  set_fill: "填滿色彩",
+  set_alignment: "對齊",
+  set_number_format: "數值格式",
+  set_column_width: "調整欄寬",
 };
 
 function describeOperations(operations: readonly string[]): string {
-  return operations.map((op) => OPERATION_LABELS[op] ?? op).join("、");
+  return [...new Set(operations)].map((op) => OPERATION_LABELS[op] ?? op).join("、");
 }
 
 /** How the cell editor was opened: by typing (arrows commit) or with F2/double-click (arrows move the caret). */
@@ -77,7 +101,9 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   const blocks = new Map<number, Promise<void>>();
   let editing: { pos: CellPos; mode: EditMode } | null = null;
   let barEditing = false;
-  let dragging = false;
+  let dragging: "cells" | "rows" | "cols" | null = null;
+  let resizing: { col: number; startX: number; startPx: number; px: number } | null = null;
+  let menu: HTMLElement | null = null;
   let renderedRows = { first: 0, last: -1 };
   let frame = 0;
 
@@ -102,6 +128,35 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     statusText,
     versionText,
   );
+
+  // --- formatting toolbar ---
+  const boldButton = button("B", "sheet-bold", "粗體 (Ctrl+B)");
+  boldButton.classList.add("bold");
+  const italicButton = button("I", "sheet-italic", "斜體 (Ctrl+I)");
+  italicButton.classList.add("italic");
+  const fillButton = button("填滿", "sheet-fill", "以所選色彩填滿");
+  const fillColor = h("input", { attrs: { type: "color", value: "#ffff00", "aria-label": "填滿色彩", "data-testid": "sheet-fill-color" } });
+  const noFillButton = button("無填滿", "sheet-fill-none", "移除填滿色彩");
+  const alignButtons: Record<Alignment, HTMLButtonElement> = {
+    left: button("靠左", "sheet-align-left", "靠左對齊"),
+    center: button("置中", "sheet-align-center", "置中對齊"),
+    right: button("靠右", "sheet-align-right", "靠右對齊"),
+  };
+  const formatSelect = h(
+    "select",
+    { attrs: { "aria-label": "數值格式", title: "數值格式", "data-testid": "sheet-number-format" } },
+    ...NUMBER_FORMATS.map(({ code, label }) => h("option", { text: label, attrs: { value: code } })),
+  );
+  const customFormat = h("option", { attrs: { value: "" } });
+  const formatBar = h(
+    "div",
+    { class: "viewer-toolbar", attrs: { role: "toolbar", "aria-label": "格式工具列", "data-testid": "sheet-format-bar" } },
+    h("div", { class: "tool-group" }, boldButton, italicButton),
+    h("div", { class: "tool-group" }, fillButton, fillColor, noFillButton),
+    h("div", { class: "tool-group" }, ...Object.values(alignButtons)),
+    h("div", { class: "tool-group" }, formatSelect),
+  );
+  formatBar.hidden = true;
   const nameBox = h("input", {
     class: "name-box",
     attrs: { type: "text", "aria-label": "名稱方塊（輸入儲存格位址後按 Enter 前往）", spellcheck: "false", "data-testid": "sheet-name-box" },
@@ -131,15 +186,21 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   );
   const editor = h("input", { class: "cell-editor", attrs: { type: "text", "aria-label": "編輯儲存格", spellcheck: "false", "data-testid": "sheet-editor" } });
   const tabs = h("div", { class: "sheet-tabs", attrs: { role: "tablist", "aria-label": "工作表", "data-testid": "sheet-tabs" } });
+  const addSheetButton = button("＋", "sheet-add", "新增工作表");
+  const sheetMenuButton = button("⋯", "sheet-menu-button", "工作表選單");
+  sheetMenuButton.setAttribute("aria-haspopup", "menu");
+  const sheetTools = h("div", { class: "tool-group" }, addSheetButton, sheetMenuButton);
+  sheetTools.hidden = true;
 
   const root = h(
     "div",
     { class: "spreadsheet", attrs: { "data-testid": "spreadsheet" } },
     toolbar,
+    formatBar,
     formulaBar,
     message,
     scroller,
-    tabs,
+    h("div", { class: "sheet-tabbar" }, tabs, sheetTools),
   );
   host.append(root);
 
@@ -154,23 +215,34 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     widths = Array.from({ length: extent.columns }, (_, i) => columnPx(declared[columnLetter(i + 1)]));
   }
 
+  function tableWidth(): string {
+    return `${ROW_HEAD_PX + widths.reduce((a, b) => a + b, 0)}px`;
+  }
+
   function buildHeader(): void {
     colgroup.replaceChildren(
       h("col", { attrs: { style: `width:${ROW_HEAD_PX}px` } }),
       ...widths.map((w) => h("col", { attrs: { style: `width:${w}px` } })),
     );
     headRow.replaceChildren(
-      h("th", { class: "corner", attrs: { scope: "col" } }),
+      h("th", { class: "corner", attrs: { scope: "col", title: "選取使用範圍 (Ctrl+A)" } }),
       ...widths.map((_, i) =>
-        h("th", { text: columnLetter(i + 1), attrs: { scope: "col", "data-col": String(i + 1) } }),
+        h(
+          "th",
+          { text: columnLetter(i + 1), attrs: { scope: "col", "data-col": String(i + 1) } },
+          editable && h("span", { class: "col-resize", attrs: { "data-resize": String(i + 1), "aria-hidden": "true" } }),
+        ),
       ),
     );
-    table.style.width = `${ROW_HEAD_PX + widths.reduce((a, b) => a + b, 0)}px`;
+    table.style.width = tableWidth();
   }
 
   function fillCell(td: HTMLTableCellElement, pos: CellPos): void {
     const cell = cellAt(pos);
-    td.textContent = displayText(cell);
+    const editingHere = editing !== null && editing.pos.row === pos.row && editing.pos.col === pos.col;
+    // Re-attaching an open editor would drop its focus and commit half-typed text.
+    if (!editingHere) td.textContent = displayText(cell);
+    else if (!td.contains(editor)) td.replaceChildren(editor);
     td.classList.toggle("num", alignsRight(cell));
     td.classList.toggle("bold", cell?.bold === true);
     td.classList.toggle("italic", cell?.italic === true);
@@ -178,10 +250,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     td.classList.toggle("error-value", cell?.type === "error");
     const fill = fillCss(cell?.fill_color);
     td.style.background = fill ?? "";
-    if (editing && editing.pos.row === pos.row && editing.pos.col === pos.col) {
-      td.textContent = "";
-      td.append(editor);
-    }
+    td.style.textAlign = alignmentOf(cell) ?? "";
   }
 
   function viewportHeight(): number {
@@ -285,6 +354,26 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     const range = rangeOf(selection);
     nameBox.value = rangeName(range);
     formulaInput.value = editing ? editor.value : editText(cellAt(selection.focus));
+    updateFormatState();
+  }
+
+  /** Show the active cell's formatting in the toolbar. */
+  function updateFormatState(): void {
+    const cell = cellAt(selection.focus);
+    boldButton.setAttribute("aria-pressed", String(cell?.bold === true));
+    italicButton.setAttribute("aria-pressed", String(cell?.italic === true));
+    const align = alignmentOf(cell);
+    for (const [name, el] of Object.entries(alignButtons)) el.setAttribute("aria-pressed", String(name === align));
+    const code = cell?.number_format ?? "General";
+    if (NUMBER_FORMATS.some((f) => f.code === code)) {
+      customFormat.remove();
+      formatSelect.value = code;
+    } else {
+      customFormat.value = code;
+      customFormat.textContent = `其他 (${code})`;
+      formatSelect.append(customFormat);
+      formatSelect.value = code;
+    }
   }
 
   function updateControls(): void {
@@ -295,6 +384,13 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     undoButton.title = undoStep ? `復原：${describeOperations(undoStep.operations)}` : "沒有可復原的步驟";
     redoButton.title = redoStep ? `重做：${describeOperations(redoStep.operations)}` : "沒有可重做的步驟";
     readOnly.hidden = editable || sheets.length === 0;
+    formatBar.hidden = !editable;
+    sheetTools.hidden = !editable;
+    for (const el of formatBar.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>("button, input, select")) {
+      el.disabled = busy;
+    }
+    addSheetButton.disabled = busy;
+    sheetMenuButton.disabled = busy;
     formulaInput.readOnly = !editable || busy;
     versionText.textContent = editable && history ? `版本 ${history.version}` : "";
     const range = rangeOf(selection);
@@ -327,7 +423,17 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
             "data-testid": `sheet-tab-${s.index}`,
             title: s.dimensions ? `${s.name}（${s.dimensions}）` : `${s.name}（空白）`,
           },
-          on: { click: () => switchSheet(s.index) },
+          on: {
+            click: () => switchSheet(s.index),
+            dblclick: () => startRename(s.index),
+            contextmenu: (event) => {
+              if (!editable || busy) return;
+              event.preventDefault();
+              switchSheet(s.index);
+              const { clientX, clientY } = event as MouseEvent;
+              openSheetMenu(clientX, clientY);
+            },
+          },
         }),
       ),
     );
@@ -391,26 +497,43 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   }
 
   // --- server round trips ---
-  async function reloadMeta(): Promise<void> {
+  /**
+   * Re-read the sheets (and history). The current sheet is followed by name, since
+   * undo/redo may move, add or remove sheets; `open` names the index to show instead.
+   */
+  async function reloadMeta(open?: number): Promise<void> {
+    const name = sheet()?.name;
     const list = await ctx.api.sheets(doc.id);
     if (disposed) return;
     sheets = list.sheets;
     editable = list.editable;
-    if (!sheets.some((s) => s.index === sheetIndex)) sheetIndex = visibleSheets(sheets)[0]?.index ?? 0;
+    const wanted = open ?? sheets.find((s) => s.name === name)?.index ?? sheetIndex;
+    const shown = visibleSheets(sheets);
+    const next = shown.find((s) => s.index === wanted) ?? shown.filter((s) => s.index < wanted).pop() ?? shown[0];
+    sheetIndex = next?.index ?? 0;
+    if (name !== undefined && next?.name !== name && (open !== undefined || sheetIndex !== wanted)) resetPosition();
     if (editable) {
       history = await ctx.api.history(doc.id);
     }
   }
 
-  async function run(action: () => Promise<unknown>, after?: SheetSelection): Promise<void> {
+  /** Select A1 and scroll to the top left (when another sheet is shown). */
+  function resetPosition(): void {
+    selection = selectCell({ row: 1, col: 1 });
+    scroller.scrollTop = 0;
+    scroller.scrollLeft = 0;
+  }
+
+  /** Run a server change, then re-read everything; `open` is the sheet index to show afterwards. */
+  async function run(action: () => Promise<unknown>, open?: number): Promise<void> {
     if (busy || disposed) return;
     busy = true;
+    closeMenu();
     updateControls();
     try {
       await action();
       if (disposed) return;
-      if (after) selection = after;
-      await reloadMeta();
+      await reloadMeta(open);
       if (disposed) return;
       buildTabs();
       rebuild();
@@ -420,7 +543,10 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
       ctx.notify(`操作失敗：${describeError(error)}`, "error");
       try {
         await reloadMeta();
-        if (!disposed) rebuild();
+        if (!disposed) {
+          buildTabs();
+          rebuild();
+        }
       } catch {
         // keep the current grid; the notice already reports the failure
       }
@@ -451,11 +577,176 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     if (index === sheetIndex || busy) return;
     cancelEdit();
     sheetIndex = index;
-    selection = selectCell({ row: 1, col: 1 });
-    scroller.scrollTop = 0;
-    scroller.scrollLeft = 0;
+    resetPosition();
     rebuild();
   }
+
+  // --- sheet management ---
+  function sheetOperation(op: string, params: Record<string, unknown>, open: number): void {
+    if (!editable || busy) return;
+    void run(() => ctx.api.edit(doc.id, [{ op, params }]), open);
+  }
+
+  /** Add an empty sheet after the current one and show it. */
+  function addSheet(): void {
+    const index = sheetIndex + 1;
+    sheetOperation("add_sheet", { title: newSheetName(sheets), index }, index);
+  }
+
+  function copySheet(): void {
+    const current = sheet();
+    if (current) sheetOperation("copy_sheet", { sheet: sheetIndex, title: copySheetName(current.name, sheets) }, sheetIndex + 1);
+  }
+
+  function moveSheet(step: -1 | 1): void {
+    const index = movedSheetIndex(sheets, sheetIndex, step);
+    if (index !== null) sheetOperation("move_sheet", { sheet: sheetIndex, index }, index);
+  }
+
+  function deleteSheet(): void {
+    sheetOperation("delete_sheet", { sheet: sheetIndex }, sheetIndex);
+  }
+
+  /** Replace the tab of sheet `index` by a text box holding its name. */
+  function startRename(index: number): void {
+    const current = sheets.find((s) => s.index === index);
+    const tab = tabs.querySelector<HTMLElement>(`[data-sheet="${index}"]`);
+    if (!editable || busy || !current || !tab) return;
+    const input = h("input", {
+      class: "sheet-rename",
+      attrs: { type: "text", "aria-label": "工作表名稱", spellcheck: "false", "data-testid": "sheet-rename" },
+    });
+    input.value = current.name;
+    let done = false;
+    const finish = (focusGrid: boolean) => {
+      done = true;
+      input.replaceWith(tab);
+      if (focusGrid) scroller.focus({ preventScroll: true });
+    };
+    /** Send the new name; an unusable one is reported and (with Enter) stays open. */
+    const submit = (fromBlur: boolean) => {
+      if (done) return;
+      const title = input.value.trim();
+      const problem = title === current.name ? null : sheetNameError(title, sheets, index);
+      if (problem) {
+        ctx.notify(problem, "error");
+        if (fromBlur) finish(false);
+        return;
+      }
+      finish(!fromBlur);
+      if (title !== current.name) sheetOperation("rename_sheet", { sheet: index, title }, index);
+    };
+    input.addEventListener("keydown", (event) => {
+      const key = event as KeyboardEvent;
+      if (key.isComposing) return;
+      if (key.key === "Enter") submit(false);
+      else if (key.key === "Escape") finish(true);
+      else return;
+      event.preventDefault();
+    });
+    input.addEventListener("blur", () => submit(true));
+    tab.replaceWith(input);
+    input.focus();
+    input.select();
+  }
+
+  function closeMenu(): void {
+    menu?.remove();
+    menu = null;
+  }
+
+  /** Open the menu of the current sheet with its lower left corner at the given point. */
+  function openSheetMenu(x: number, y: number): void {
+    closeMenu();
+    const item = (text: string, testid: string, action: () => void, disabled = false) => {
+      const el = h("button", {
+        text,
+        attrs: { type: "button", role: "menuitem", "data-testid": testid },
+        on: {
+          click: () => {
+            closeMenu();
+            scroller.focus({ preventScroll: true });
+            action();
+          },
+        },
+      });
+      el.disabled = disabled;
+      return el;
+    };
+    menu = h(
+      "div",
+      { class: "sheet-menu", attrs: { role: "menu", "aria-label": "工作表選單", "data-testid": "sheet-menu" } },
+      item("新增工作表", "sheet-menu-add", addSheet),
+      item("重新命名…", "sheet-menu-rename", () => startRename(sheetIndex)),
+      item("複製", "sheet-menu-copy", copySheet),
+      item("向左移", "sheet-menu-left", () => moveSheet(-1), movedSheetIndex(sheets, sheetIndex, -1) === null),
+      item("向右移", "sheet-menu-right", () => moveSheet(1), movedSheetIndex(sheets, sheetIndex, 1) === null),
+      // A workbook needs at least one visible sheet.
+      item("刪除", "sheet-menu-delete", deleteSheet, sheets.filter((s) => s.state === "visible").length < 2),
+    );
+    menu.style.left = `${x}px`;
+    menu.style.bottom = `${Math.max(0, window.innerHeight - y)}px`;
+    menu.addEventListener("keydown", (event) => {
+      const key = event as KeyboardEvent;
+      const items = [...menu!.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+      const at = items.indexOf(document.activeElement as HTMLButtonElement);
+      if (key.key === "ArrowDown") items[(at + 1) % items.length]?.focus();
+      else if (key.key === "ArrowUp") items[(at - 1 + items.length) % items.length]?.focus();
+      else if (key.key === "Escape" || key.key === "Tab") {
+        closeMenu();
+        sheetMenuButton.focus();
+      } else return;
+      event.preventDefault();
+    });
+    root.append(menu);
+    menu.querySelector("button")?.focus();
+  }
+
+  const closeMenuOutside = (event: Event) => {
+    if (menu && !menu.contains(event.target as Node)) closeMenu();
+  };
+  document.addEventListener("mousedown", closeMenuOutside);
+
+  addSheetButton.addEventListener("click", addSheet);
+  sheetMenuButton.addEventListener("click", () => {
+    const box = sheetMenuButton.getBoundingClientRect();
+    openSheetMenu(box.left, box.top);
+  });
+
+  // --- formatting ---
+  /** Apply a formatting change to the selection, writing a cell still being edited first. */
+  function format(change: FormatChange): void {
+    if (!editable || busy) return;
+    const operations: EditOperation[] = [];
+    if (editing || barEditing) {
+      const pos = editing ? editing.pos : { ...selection.focus };
+      const pending = writeOperation(sheetIndex, pos, editing ? editor.value : formulaInput.value, cellAt(pos));
+      if (pending) operations.push(pending);
+      cancelEdit();
+      barEditing = false;
+    }
+    operations.push(formatOperation(sheetIndex, rangeOf(selection), change));
+    void run(() => ctx.api.edit(doc.id, operations));
+    scroller.focus({ preventScroll: true });
+  }
+
+  const toggleStyle = (kind: "bold" | "italic") => format({ kind, on: cellAt(selection.focus)?.[kind] !== true });
+
+  formatBar.addEventListener("mousedown", (event) => {
+    // Keep the focus (and an open cell editor) when a button is pressed.
+    if ((event.target as HTMLElement).closest("button")) event.preventDefault();
+  });
+  boldButton.addEventListener("click", () => toggleStyle("bold"));
+  italicButton.addEventListener("click", () => toggleStyle("italic"));
+  fillButton.addEventListener("click", () => format({ kind: "fill", color: fillColor.value }));
+  fillColor.addEventListener("change", () => format({ kind: "fill", color: fillColor.value }));
+  noFillButton.addEventListener("click", () => format({ kind: "fill", color: null }));
+  for (const [name, el] of Object.entries(alignButtons) as [Alignment, HTMLButtonElement][]) {
+    el.addEventListener("click", () =>
+      format({ kind: "align", align: alignmentOf(cellAt(selection.focus)) === name ? null : name }),
+    );
+  }
+  formatSelect.addEventListener("change", () => format({ kind: "number", code: formatSelect.value }));
 
   // --- editing ---
   function startEdit(mode: EditMode, initial?: string): void {
@@ -519,7 +810,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
 
   function clearSelection(): void {
     if (!editable || busy) return;
-    edit(clearOperation(sheetIndex, rangeOf(selection), cells));
+    edit(clearOperation(sheetIndex, rangeOf(selection), cells, sheet()));
   }
 
   editor.addEventListener("input", () => {
@@ -595,13 +886,13 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     const key = event as KeyboardEvent;
     if (key.key === "Enter") {
       event.preventDefault();
-      const range = parseRange(nameBox.value.trim());
-      if (!range || range.right > MAX_GRID_COLUMNS) {
+      const next = parseSelection(nameBox.value);
+      if (!next || Math.max(next.anchor.col, next.focus.col) > MAX_GRID_COLUMNS) {
         ctx.notify(`無效的儲存格位址：${nameBox.value}`, "error");
         updateFormulaBar();
         return;
       }
-      setSelection({ anchor: { row: range.top, col: range.left }, focus: { row: range.bottom, col: range.right } });
+      setSelection(next);
       scroller.focus({ preventScroll: true });
     } else if (key.key === "Escape") {
       updateFormulaBar();
@@ -616,30 +907,95 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     return { row: Number(target.dataset.row), col: Number(target.dataset.col) };
   }
 
+  /** The row or column header under the pointer. */
+  function headerFromEvent(event: Event): { span: "rows" | "cols"; index: number } | null {
+    const th = (event.target as HTMLElement | null)?.closest?.("th");
+    if (!th) return null;
+    if (th.dataset.col) return { span: "cols", index: Number(th.dataset.col) };
+    return th.classList.contains("row-head") ? { span: "rows", index: Number(th.textContent) } : null;
+  }
+
+  /** Select from A1 to the last used cell. */
+  function selectUsed(): void {
+    const current = sheet();
+    if (!current) return;
+    const focus = { row: Math.max(1, current.rows), col: Math.min(Math.max(1, current.columns), MAX_GRID_COLUMNS) };
+    setSelection({ anchor: focus, focus: { row: 1, col: 1 } }, false);
+  }
+
   scroller.addEventListener("mousedown", (event) => {
     const mouse = event as MouseEvent;
     if (mouse.button !== 0) return;
-    if ((event.target as HTMLElement).closest(".cell-editor")) return;
+    const target = event.target as HTMLElement;
+    if (target.closest(".cell-editor")) return;
+    const grip = target.closest<HTMLElement>("[data-resize]");
+    if (grip) {
+      event.preventDefault();
+      if (busy) return;
+      const col = Number(grip.dataset.resize);
+      const px = widths[col - 1]!;
+      resizing = { col, startX: mouse.clientX, startPx: px, px };
+      return;
+    }
+    const header = headerFromEvent(event);
+    if (header || target.closest("th.corner")) {
+      if (editing) finishEdit(0, 0);
+      event.preventDefault();
+      scroller.focus({ preventScroll: true });
+      if (!header) {
+        selectUsed();
+        return;
+      }
+      const { span, index } = header;
+      const from = mouse.shiftKey ? (span === "cols" ? selection.anchor.col : selection.anchor.row) : index;
+      setSelection(selectSpan(span, from, index), false);
+      dragging = span;
+      return;
+    }
     const pos = posFromEvent(event);
     if (!pos) return;
     if (editing) finishEdit(0, 0);
     event.preventDefault();
     scroller.focus({ preventScroll: true });
     setSelection(mouse.shiftKey ? { anchor: selection.anchor, focus: pos } : selectCell(pos), false);
-    dragging = true;
+    dragging = "cells";
   });
 
   scroller.addEventListener("mouseover", (event) => {
     if (!dragging) return;
     const pos = posFromEvent(event);
+    if (dragging !== "cells") {
+      const header = headerFromEvent(event);
+      const index = pos ? (dragging === "cols" ? pos.col : pos.row) : header?.span === dragging ? header.index : null;
+      const { anchor, focus } = selection;
+      const [from, to] = dragging === "cols" ? [anchor.col, focus.col] : [anchor.row, focus.row];
+      if (index !== null && index !== to) setSelection(selectSpan(dragging, from, index), false);
+      return;
+    }
     if (pos && (pos.row !== selection.focus.row || pos.col !== selection.focus.col)) {
       setSelection({ anchor: selection.anchor, focus: pos }, false);
     }
   });
 
-  const stopDrag = () => {
-    dragging = false;
+  /** Follow a column border being dragged. */
+  const dragResize = (event: MouseEvent) => {
+    if (!resizing) return;
+    const { col, startX, startPx } = resizing;
+    resizing.px = Math.min(Math.max(startPx + Math.round(event.clientX - startX), MIN_COLUMN_PX), MAX_COLUMN_PX);
+    widths[col - 1] = resizing.px;
+    (colgroup.children[col] as HTMLElement).style.width = `${resizing.px}px`;
+    table.style.width = tableWidth();
   };
+  const stopDrag = () => {
+    dragging = null;
+    if (!resizing) return;
+    const { col, startPx, px } = resizing;
+    resizing = null;
+    if (px === startPx) return;
+    const operations = columnWidthOperations(sheetIndex, col, px, selection);
+    void run(() => ctx.api.edit(doc.id, operations));
+  };
+  window.addEventListener("mousemove", dragResize);
   window.addEventListener("mouseup", stopDrag);
 
   scroller.addEventListener("dblclick", (event) => {
@@ -675,6 +1031,9 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     let handled = true;
     if (mod && !key.shiftKey && key.key.toLowerCase() === "z") undo();
     else if (mod && (key.key.toLowerCase() === "y" || (key.shiftKey && key.key.toLowerCase() === "z"))) redo();
+    else if (mod && !key.shiftKey && key.key.toLowerCase() === "a") selectUsed();
+    else if (mod && !key.shiftKey && key.key.toLowerCase() === "b") toggleStyle("bold");
+    else if (mod && !key.shiftKey && key.key.toLowerCase() === "i") toggleStyle("italic");
     else if (mod && key.key === "Home") setSelection(selectCell({ row: 1, col: 1 }));
     else if (key.key === "ArrowUp") move(-1, 0);
     else if (key.key === "ArrowDown") move(1, 0);
@@ -720,6 +1079,8 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     disposed = true;
     generation += 1;
     if (frame) cancelAnimationFrame(frame);
+    window.removeEventListener("mousemove", dragResize);
     window.removeEventListener("mouseup", stopDrag);
+    document.removeEventListener("mousedown", closeMenuOutside);
   };
 }

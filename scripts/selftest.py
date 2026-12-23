@@ -340,6 +340,19 @@ def check_drawing(t: SelfTest, ids: dict[str, str]) -> None:
     )
 
 
+def styled_blank_cell(t: Any, doc_id: str) -> str:
+    """Fill an empty cell, expect `/cells?styles=true` to report it, and undo."""
+    operation = {"op": "set_fill", "params": {"range": "Y99", "color": "00FF00"}}
+    t.client.post(f"/docs/{doc_id}/edit", json={"operations": [operation]}).raise_for_status()
+    try:
+        cells = t.get_json(f"/docs/{doc_id}/cells", range="Y99", styles="true")["cells"]
+    finally:
+        t.client.post(f"/docs/{doc_id}/undo").raise_for_status()
+    found = [(c["type"], c["fill_color"]) for c in cells]
+    expect(found == [("blank", "FF00FF00")], f"unexpected cells: {found}")
+    return "blank cell with fill"
+
+
 def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
     for fmt in ("xlsx", "csv", "ods"):
         if fmt not in ids:
@@ -358,6 +371,13 @@ def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
             lambda base=base: expect(
                 t.get_json(base + "/cells?range=A1:Z100")["count"] > 0, "no cells"
             ),
+        )
+    if "xlsx" in ids:
+        t.check(
+            "sheet.xlsx.styled_blank",
+            "試算表查詢",
+            "xlsx /cells?styles=true 含有格式的空白儲存格",
+            lambda: styled_blank_cell(t, ids["xlsx"]),
         )
 
 

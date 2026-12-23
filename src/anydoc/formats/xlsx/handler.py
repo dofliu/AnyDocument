@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from openpyxl import Workbook, load_workbook
-from openpyxl.cell.cell import Cell
+from openpyxl.cell.cell import Cell, MergedCell
 from openpyxl.worksheet.worksheet import Worksheet
 
 from anydoc.core.errors import CorruptFileError
@@ -42,9 +42,10 @@ class SheetInfo:
 
 @dataclass(frozen=True)
 class CellInfo:
-    """A non-empty cell.
+    """A non-empty cell (or, on request, an empty cell that carries formatting).
 
-    ``type`` is one of ``string``, ``number``, ``boolean``, ``date``, ``formula``, ``error``.
+    ``type`` is one of ``string``, ``number``, ``boolean``, ``date``, ``formula``, ``error``
+    or ``blank``.
     For formulas ``formula`` holds the expression and ``value`` the cached result (or ``None``
     if the file carries no cached value); otherwise ``formula`` is ``None``.
     """
@@ -61,6 +62,7 @@ class CellInfo:
     font_name: str | None = None
     font_size: float | None = None
     fill_color: str | None = None
+    horizontal: str | None = None
 
 
 @dataclass(frozen=True)
@@ -524,16 +526,21 @@ class XlsxDocument:
             )
         return result
 
-    def cells(self, sheet: int | str = 0) -> list[CellInfo]:
-        """Return non-empty cells of a sheet in row-major order, with formulas and styles."""
+    def cells(self, sheet: int | str = 0, *, include_blank: bool = False) -> list[CellInfo]:
+        """Return non-empty cells of a sheet in row-major order, with formulas and styles.
+
+        ``include_blank`` adds empty cells that have formatting (``type`` ``blank``).
+        """
         ws = self._sheet(sheet)
         cached_ws = self._cached_sheet(ws)
         out: list[CellInfo] = []
         for row in ws.iter_rows():
             for cell in row:
-                if cell.value is None:
+                if isinstance(cell, MergedCell):
                     continue
-                kind = _cell_type(cell)
+                if cell.value is None and not (include_blank and cell.has_style):
+                    continue
+                kind = "blank" if cell.value is None else _cell_type(cell)
                 formula = value = None
                 if kind == "formula":
                     formula = str(cell.value)
@@ -554,6 +561,7 @@ class XlsxDocument:
                         font_name=cell.font.name,
                         font_size=float(cell.font.sz) if cell.font.sz is not None else None,
                         fill_color=_fill_color(cell),
+                        horizontal=cell.alignment.horizontal,
                     )
                 )
         return out

@@ -410,7 +410,7 @@ class SheetList(BaseModel):
 
 
 class CellItem(BaseModel):
-    """A non-empty cell."""
+    """A non-empty cell (or, with `styles=true`, an empty cell that has formatting)."""
 
     coordinate: str
     row: int
@@ -418,12 +418,15 @@ class CellItem(BaseModel):
     value: str | float | bool | None = Field(
         description="Value (formula result for formulas; dates as ISO 8601 text)."
     )
-    type: str = Field(description="`string`, `number`, `boolean`, `date`, `formula` or `error`.")
+    type: str = Field(
+        description="`string`, `number`, `boolean`, `date`, `formula`, `error` or `blank`."
+    )
     formula: str | None = Field(None, description="Formula text (with `=`) or null.")
     number_format: str | None = None
     bold: bool | None = None
     italic: bool | None = None
     fill_color: str | None = Field(None, description="Solid fill as ARGB hex.")
+    horizontal: str | None = Field(None, description="Horizontal alignment, if set.")
 
 
 class CellList(BaseModel):
@@ -1244,10 +1247,14 @@ def create_app(
                 description="Range such as `A1:Z100` (default); at most 100,000 cells.",
             ),
         ] = None,
+        styles: Annotated[
+            bool,
+            Query(description="Also return empty cells that have formatting (XLSX/XLS)."),
+        ] = False,
     ) -> CellList:
         """Return the non-empty cells of a range with values, formulas and basic styles."""
         try:
-            window = sheet_cells(record.path, record.format, sheet, cell_range)
+            window = sheet_cells(record.path, record.format, sheet, cell_range, styles=styles)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         return CellList(

@@ -186,6 +186,9 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
 - 檢視端點（`anydoc.server.views`，可脫離框架單獨使用）：`/docs/{id}/info`、`/parts`、`/text`（`offset`/`limit` 字元視窗、`format=plain`）、
   `/render`（可渲染單位清單）與 `/render/{part}`（`format=png|jpeg|webp|svg`、`size` 16–4096，含 ETag/304）。Office/ODF/RTF 經 LibreOffice
   轉 PDF 後渲染，PDF 快取於工作階段目錄 `.cache/`（以檔案 mtime+size 為鍵）。上傳的 SVG 原樣回傳但加上 CSP `sandbox` 與 `nosniff`。
+- 試算表查詢（`anydoc.server.sheets`，T113）：`/docs/{id}/sheets`、`/docs/{id}/cells?sheet=&range=&styles=`；`styles=true` 另外回傳
+  有格式的空白儲存格（`type: "blank"`，XLSX/XLS）。`column_widths` 會展開共用的 `<col min max>`（至第 256 欄或最後使用欄），
+  修改其中一欄時先拆分該項目，避免寫出重疊的 `<col>`。
 - 編輯端點（`anydoc.server.edits`，可脫離框架單獨使用）：`GET /docs/{id}/operations`（該格式可用操作與參數 JSON Schema）、
   `POST /docs/{id}/edit`（body `{"operations": [{"op": "rotate_pages", "params": {...}}]}`，最多 100 個，依序套用為一個可復原步驟，
   任一失敗則文件不變；參數以 pydantic 白名單模型驗證（`extra="forbid"`），不開放 `font_path`、`password` 等伺服器端選項）、
