@@ -353,6 +353,38 @@ def styled_blank_cell(t: Any, doc_id: str) -> str:
     return "blank cell with fill"
 
 
+def linked_workbook() -> bytes:
+    """A workbook whose second sheet depends on the first directly and through a name."""
+    from openpyxl import Workbook
+    from openpyxl.workbook.defined_name import DefinedName
+
+    wb = Workbook()
+    ws: Any = wb.active
+    ws.title = "Data"
+    for value in (1, 2, 4, 8):
+        ws.append([value])
+    wb.defined_names["Total"] = DefinedName("Total", attr_text="Data!$A$1:$A$4")
+    calc = wb.create_sheet("Calc")
+    calc["A1"], calc["A2"] = "=SUM(Data!A1:A4)", "=SUM(Total)"
+    data = io.BytesIO()
+    wb.save(data)
+    return data.getvalue()
+
+
+def edit_keeps_results(t: Any, operations: list[dict[str, Any]], expected: list[int]) -> str:
+    """Apply structural edits to :func:`linked_workbook` and compare its results."""
+    doc_id = t.upload("linked.xlsx", linked_workbook())["id"]
+    try:
+        body = {"operations": operations}
+        t.client.post(f"/docs/{doc_id}/edit", json=body).raise_for_status()
+        cells = t.get_json(f"/docs/{doc_id}/cells", sheet="Calc", range="A1:A2")["cells"]
+    finally:
+        t.client.delete(f"/docs/{doc_id}")
+    found = [c["value"] for c in cells]
+    expect(found == expected, f"results {found}, expected {expected}")
+    return f"results {found}"
+
+
 def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
     for fmt in ("xlsx", "csv", "ods"):
         if fmt not in ids:
@@ -379,6 +411,24 @@ def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
             "xlsx /cells?styles=true 含有格式的空白儲存格",
             lambda: styled_blank_cell(t, ids["xlsx"]),
         )
+    shift = [
+        {"op": "insert_rows", "params": {"sheet": "Data", "at": 2, "amount": 2}},
+        {"op": "insert_cols", "params": {"sheet": "Data", "at": "A"}},
+        {"op": "delete_rows", "params": {"sheet": "Data", "at": 1}},
+    ]
+    t.check(
+        "sheet.xlsx.shift_references",
+        "試算表查詢",
+        "xlsx 插入/刪除列欄後公式與具名範圍的計算結果",
+        lambda: edit_keeps_results(t, shift, [14, 14]),
+    )
+    rename = [{"op": "rename_sheet", "params": {"sheet": "Data", "title": "New Data"}}]
+    t.check(
+        "sheet.xlsx.rename_references",
+        "試算表查詢",
+        "xlsx 工作表改名後公式與具名範圍的計算結果",
+        lambda: edit_keeps_results(t, rename, [15, 15]),
+    )
 
 
 def check_multipart(t: SelfTest, ids: dict[str, str]) -> None:

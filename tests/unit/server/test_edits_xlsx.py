@@ -253,6 +253,33 @@ def test_insert_and_delete_rows_and_columns(tmp_path: Path) -> None:
     assert rows[1][:3] == list(TABLE_ROWS[0])
 
 
+def test_row_and_column_edits_update_references(tmp_path: Path) -> None:
+    path = _xlsx(tmp_path)
+    _apply(
+        path,
+        _op("add_sheet", title="Calc"),
+        _op("set_range", sheet="Calc", top_left="A1", rows=[[1], [2], [4]]),
+        _op("set_cell", sheet="Calc", cell="C1", value="=SUM(A1:A3)"),
+        _op("set_row_height", sheet="Calc", row=2, height=33),
+        _op("insert_rows", sheet="Calc", at=2),
+        _op("insert_cols", sheet="Calc", at="A"),
+    )
+    doc = _open(path)
+    assert doc.calculate()["Calc"] == {"D1": 7}
+    assert doc.layout("Calc")["row_heights"] == {3: 33}
+    doc.close()
+    _apply(path, _op("delete_rows", sheet="Calc", at=4))
+    doc = _open(path)
+    assert doc.calculate()["Calc"] == {"D1": 3}
+    doc.close()
+
+
+def test_insert_that_pushes_content_off_the_sheet_is_refused(tmp_path: Path) -> None:
+    path = _xlsx(tmp_path)
+    _apply(path, _op("set_cell", cell="XFD1", value=1))
+    _invalid(path, _op("insert_cols", at="A"), match="off the sheet")
+
+
 def test_row_column_limits(tmp_path: Path) -> None:
     path = _xlsx(tmp_path)
     _invalid(path, _op("insert_rows", at=0), match="at")

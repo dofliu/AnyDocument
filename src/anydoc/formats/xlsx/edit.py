@@ -11,6 +11,8 @@ from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
 from openpyxl.worksheet.cell_range import CellRange
 from openpyxl.worksheet.worksheet import Worksheet
 
+from anydoc.formats.xlsx.structure import shift_cells
+
 _BAD_TITLE = re.compile(r"[\[\]:*?/\\]")
 MAX_TITLE = 31
 
@@ -174,58 +176,28 @@ def _norm(ref: str) -> str:
     return ref
 
 
-def _shift_merges(ws: Worksheet, *, axis: str, at: int, amount: int) -> None:
-    """Shift merged ranges after an insert (amount>0) or delete (amount<0) at ``at``."""
-    ranges = [CellRange(str(r)) for r in ws.merged_cells.ranges]
-    for r in list(ws.merged_cells.ranges):
-        ws.merged_cells.remove(r)
-    for r in ranges:
-        lo, hi = (r.min_row, r.max_row) if axis == "row" else (r.min_col, r.max_col)
-        if amount > 0:
-            lo, hi = (lo + amount if lo >= at else lo), (hi + amount if hi >= at else hi)
-        else:
-            gone = -amount
-            end = at + gone - 1
-            if lo >= at and hi <= end:
-                continue  # merge entirely deleted
-            new_lo = lo if lo < at else max(at, lo - gone)
-            new_hi = hi if hi < at else (hi - gone if hi > end else at - 1)
-            lo, hi = new_lo, new_hi
-        if axis == "row":
-            r.min_row, r.max_row = lo, hi
-        else:
-            r.min_col, r.max_col = lo, hi
-        if r.min_row == r.max_row and r.min_col == r.max_col:
-            continue
-        ws.merge_cells(r.coord)
-
-
 def insert_rows(ws: Worksheet, at: int, amount: int = 1) -> None:
-    """Insert ``amount`` blank rows before 1-based row ``at`` (merges shift; formulas do not)."""
+    """Insert ``amount`` blank rows before 1-based row ``at``; all references follow."""
     _check_pos(at, amount)
-    ws.insert_rows(at, amount)
-    _shift_merges(ws, axis="row", at=at, amount=amount)
+    shift_cells(ws, "row", at, amount)
 
 
 def delete_rows(ws: Worksheet, at: int, amount: int = 1) -> None:
-    """Delete ``amount`` rows starting at 1-based row ``at``."""
+    """Delete ``amount`` rows starting at 1-based row ``at``; lost references are ``#REF!``."""
     _check_pos(at, amount)
-    ws.delete_rows(at, amount)
-    _shift_merges(ws, axis="row", at=at, amount=-amount)
+    shift_cells(ws, "row", at, -amount)
 
 
 def insert_cols(ws: Worksheet, at: int, amount: int = 1) -> None:
-    """Insert ``amount`` blank columns before 1-based column ``at``."""
+    """Insert ``amount`` blank columns before 1-based column ``at``; all references follow."""
     _check_pos(at, amount)
-    ws.insert_cols(at, amount)
-    _shift_merges(ws, axis="col", at=at, amount=amount)
+    shift_cells(ws, "col", at, amount)
 
 
 def delete_cols(ws: Worksheet, at: int, amount: int = 1) -> None:
-    """Delete ``amount`` columns starting at 1-based column ``at``."""
+    """Delete ``amount`` columns starting at column ``at``; lost references are ``#REF!``."""
     _check_pos(at, amount)
-    ws.delete_cols(at, amount)
-    _shift_merges(ws, axis="col", at=at, amount=-amount)
+    shift_cells(ws, "col", at, -amount)
 
 
 def _check_pos(at: int, amount: int) -> None:
