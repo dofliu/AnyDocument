@@ -371,7 +371,7 @@ def linked_workbook() -> bytes:
     return data.getvalue()
 
 
-def edit_keeps_results(t: Any, operations: list[dict[str, Any]], expected: list[int]) -> str:
+def edit_keeps_results(t: Any, operations: list[dict[str, Any]], expected: list[Any]) -> str:
     """Apply structural edits to :func:`linked_workbook` and compare its results."""
     doc_id = t.upload("linked.xlsx", linked_workbook())["id"]
     try:
@@ -428,6 +428,18 @@ def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
         "試算表查詢",
         "xlsx 工作表改名後公式與具名範圍的計算結果",
         lambda: edit_keeps_results(t, rename, [15, 15]),
+    )
+    # A new sheet that reuses a deleted sheet's name must not revive the old references.
+    delete = [
+        {"op": "delete_sheet", "params": {"sheet": "Data"}},
+        {"op": "add_sheet", "params": {"title": "Data"}},
+        {"op": "set_cell", "params": {"sheet": "Data", "cell": "A1", "value": 9}},
+    ]
+    t.check(
+        "sheet.xlsx.delete_references",
+        "試算表查詢",
+        "xlsx 刪除工作表後公式與具名範圍變成 #REF!",
+        lambda: edit_keeps_results(t, delete, ["#REF!", "#REF!"]),
     )
 
 

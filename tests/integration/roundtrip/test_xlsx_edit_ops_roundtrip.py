@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
-from openpyxl import load_workbook
+import pytest
+from openpyxl import Workbook, load_workbook
+from openpyxl.workbook.defined_name import DefinedName
 
 import anydoc
 from anydoc.formats.xlsx import XlsxDocument
@@ -88,3 +91,27 @@ def test_undo_chain_returns_to_the_original(tmp_path: Path) -> None:
     editor.redo()
     editor.redo()
     assert load_workbook(path).sheetnames == ["分數", "備註", "摘要"]
+
+
+@pytest.mark.requires("libreoffice")
+def test_libreoffice_recalculates_renamed_references(tmp_path: Path) -> None:
+    """Formulas through the new sheet name and a defined name work in another application."""
+    from anydoc.external.libreoffice import convert_with_libreoffice
+
+    wb = Workbook()
+    calc: Any = wb.active
+    calc.title = "Calc"
+    calc["A1"], calc["B1"] = "=SUM(Data!A1:A4)", "=SUM(Total)"
+    data = wb.create_sheet("Data")
+    for value in (1, 2, 4, 8):
+        data.append([value])
+    wb.defined_names["Total"] = DefinedName("Total", attr_text="Data!$A$1:$A$4")
+    path = tmp_path / "linked.xlsx"
+    wb.save(path)
+    DocumentEditor(path, "xlsx").apply(
+        [{"op": "rename_sheet", "params": {"sheet": "Data", "title": "It's 資料"}}]
+    )
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    csv = convert_with_libreoffice(path, "csv", out_dir)
+    assert csv.read_text(encoding="utf-8").strip() == "15,15"

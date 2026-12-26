@@ -1,4 +1,4 @@
-"""Insert and delete rows/columns while keeping every reference in the workbook valid (T113c).
+"""Keep every reference in a workbook valid when cells move or a sheet is renamed (T113c, T203).
 
 openpyxl only moves cells. A spreadsheet application also rewrites everything that points
 at the moved cells: formulas on every sheet, defined names, merged ranges, row heights and
@@ -9,12 +9,14 @@ tables, charts, pictures, print settings, page breaks, hyperlinks and pivot tabl
 References to deleted cells become ``#REF!``. Edits that a spreadsheet application refuses
 (cutting an array formula or a pivot table, removing a table's header row, pushing content
 off the sheet) raise ``ValueError`` before anything is changed.
+
+:func:`rename_references` walks the same places when a sheet gets a new name.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from copy import copy
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -232,6 +234,68 @@ def _uses_removed(table: str, columns: str, removed: dict[str, set[str] | None])
     return any(re.sub(r"'(.)", r"\1", f.lstrip("@")).lower() in names for f in found)
 
 
+_PLAIN_TITLE = re.compile(r"[^\W\d][\w.]*")
+_CELL_LIKE = re.compile(r"[A-Za-z]{1,3}\d+|[Rr]\d*[Cc]\d*|[Rr]|[Cc]")
+
+
+def sheet_ref(title: str) -> str:
+    """Return ``title`` as it is written before ``!`` in a formula, quoted when needed.
+
+    Names that start with a digit, contain spaces or symbols, or look like a cell
+    reference (``A1``, ``R1C1``) must be quoted; quotes inside the name are doubled.
+    """
+    if _PLAIN_TITLE.fullmatch(title) and not _CELL_LIKE.fullmatch(title):
+        return title
+    return "'" + title.replace("'", "''") + "'"
+
+
+_SHEET_PREFIX_RE = re.compile(
+    rf"""
+    "(?:[^"]|"")*"                                      # string literal
+  | '(?P<quoted>(?:[^']|'')+)'!
+  | (?P<book>\[[^\[\]]+\])?(?P<first>[\w.]+)(?::(?P<last>[\w.]+))?!
+  | [\w.\\]*{_BRACKETS}                                 # structured reference
+  | \#[A-Za-z/0]+[!?]?                                  # error literal
+  | [\w.\\?]+                                           # function, name or number
+    """,
+    re.VERBOSE,
+)
+
+
+def rename_formula(text: str, old: str, new: str, titles: Collection[str] = ()) -> str:
+    """Replace the sheet name ``old`` by ``new`` in the references of formula text.
+
+    ``titles`` are the sheet names of the workbook. They tell the sheet span in
+    ``S1:S3!A1`` (either end may be renamed) from the range operator in ``A1:S3!B2``.
+    String literals and references to other workbooks are left alone.
+    """
+    target = old.lower()
+    known = {t.lower() for t in titles} | {target}
+
+    def span(first: str, last: str) -> str:
+        ends = [new if t.lower() == target else t for t in (first, last)]
+        if all(sheet_ref(t) == t for t in ends):
+            return ":".join(ends) + "!"
+        return "'" + ":".join(ends).replace("'", "''") + "'!"
+
+    def replace(m: re.Match[str]) -> str:
+        if m["quoted"]:
+            names = m["quoted"].replace("''", "'").split(":")
+            if "[" in m["quoted"] or target not in (n.lower() for n in names):
+                return m[0]
+            return f"{sheet_ref(new)}!" if len(names) == 1 else span(names[0], names[-1])
+        first, last = m["first"], m["last"]
+        if not first or m["book"] or target not in (first.lower(), (last or "").lower()):
+            return m[0]
+        if last is None:
+            return f"{sheet_ref(new)}!"
+        if first.lower() in known and not _CELL_LIKE.fullmatch(first):
+            return span(first, last)
+        return f"{first}:{sheet_ref(new)}!" if last.lower() == target else m[0]
+
+    return _SHEET_PREFIX_RE.sub(replace, text)
+
+
 # ---------------------------------------------------------------------------
 # Whole-sheet operation
 # ---------------------------------------------------------------------------
@@ -267,8 +331,55 @@ def shift_cells(ws: Worksheet, axis: Axis, at: int, amount: int) -> None:
             text, shift, ws.title, home, absolute_only=absolute_only, removed_columns=removed
         )
 
-    _rewrite_workbook(wb, ws, shift, rewrite)
+    _rewrite_workbook(wb, rewrite, ws, shift)
+    _rewrite_links(wb, lambda location: rewrite(location, None))
     _write_new_headers(ws, added)
+
+
+def rename_references(wb: Any, old: str, new: str) -> None:
+    """Point everything that refers to sheet ``old`` at ``new`` (the sheet's new title)."""
+    titles = [*wb.sheetnames, old]
+
+    def rewrite(text: str, home: str | None, absolute_only: bool = False) -> str:
+        return rename_formula(text, old, new, titles)
+
+    def rename_link(location: str) -> str:
+        title, mark, target = location.rpartition("!")
+        if mark and title.lower() == old.lower():  # links may omit the quotes of a name
+            return f"{sheet_ref(new)}!{target}"
+        if _UNQUOTED_LINK.fullmatch(title):
+            return location
+        return rename_formula(location, old, new, titles)
+
+    _rewrite_workbook(wb, rewrite)
+    _rewrite_links(wb, rename_link)
+    for sheet in wb.worksheets:
+        for pivot in sheet._pivots:
+            _rename_pivot_source(pivot.cache.cacheSource, old, new)
+    for sheet in [*wb.worksheets, *wb.chartsheets]:
+        for chart in sheet._charts:
+            source = chart.pivotSource
+            m = _PIVOT_CHART_SOURCE.fullmatch(source.name) if source is not None else None
+            if m and m["title"].replace("''", "'").lower() == old.lower():
+                name = new.replace("'", "''") if m["quote"] else new
+                source.name = f"{m['book']}{m['quote']}{name}{m['quote']}!{m['pivot']}"
+
+
+# A link to a sheet whose name should have been quoted, such as ``My Data!A1``.
+_UNQUOTED_LINK = re.compile(r"[^',!]*\s[^',!]*")
+# ``[Book.xlsx]Sheet!PivotTable1``: the pivot table that a pivot chart shows.
+_PIVOT_CHART_SOURCE = re.compile(
+    r"(?P<book>(?:\[[^\]]*\])?)(?P<quote>'?)(?P<title>.+)(?P=quote)!(?P<pivot>[^!]*)"
+)
+
+
+def _rename_pivot_source(cache_source: Any, old: str, new: str) -> None:
+    sources = [cache_source.worksheetSource]
+    if cache_source.consolidation is not None:
+        sources += cache_source.consolidation.rangeSets or ()
+    for source in sources:
+        if source is not None and (source.sheet or "").lower() == old.lower():
+            source.sheet = new
 
 
 def _check(ws: Any, shift: Shift) -> None:
@@ -609,11 +720,15 @@ def _write_new_headers(ws: Worksheet, added: list[tuple[Table, set[int]]]) -> No
 _Rewrite = Callable[..., str]
 
 
-def _rewrite_workbook(wb: Any, ws: Worksheet, shift: Shift, rewrite: _Rewrite) -> None:
+def _rewrite_workbook(
+    wb: Any, rewrite: _Rewrite, ws: Worksheet | None = None, shift: Shift | None = None
+) -> None:
+    """Apply ``rewrite`` to all formula text; ``shift`` also moves the ranges stored on ``ws``."""
     for sheet in wb.worksheets:
-        _rewrite_cells(sheet, shift, rewrite, edited=sheet is ws)
-        _rewrite_conditional_formats(sheet, shift, rewrite, edited=sheet is ws)
-        _rewrite_validations(sheet, shift, rewrite, edited=sheet is ws)
+        own = shift if sheet is ws else None
+        _rewrite_cells(sheet, own, rewrite)
+        _rewrite_conditional_formats(sheet, own, rewrite)
+        _rewrite_validations(sheet, own, rewrite)
         for table in sheet.tables.values():
             for column in table.tableColumns:
                 for formula in (column.calculatedColumnFormula, column.totalsRowFormula):
@@ -630,19 +745,29 @@ def _rewrite_workbook(wb: Any, ws: Worksheet, shift: Shift, rewrite: _Rewrite) -
                     ref.f = rewrite(ref.f, None)
 
 
-def _rewrite_cells(sheet: Worksheet, shift: Shift, rewrite: _Rewrite, *, edited: bool) -> None:
+def _rewrite_links(wb: Any, rewrite: Callable[[str], str]) -> None:
+    """Apply ``rewrite`` to the locations of links into the workbook."""
+    for sheet in wb.worksheets:
+        for cell in sheet._cells.values():
+            link = cell.hyperlink
+            if link is None:
+                continue
+            if link.location:
+                mark = "#" if link.location.startswith("#") else ""
+                link.location = mark + rewrite(link.location.removeprefix("#"))
+            if link.target and link.target.startswith("#"):
+                link.target = "#" + rewrite(link.target[1:])
+
+
+def _rewrite_cells(sheet: Worksheet, shift: Shift | None, rewrite: _Rewrite) -> None:
     for cell in sheet._cells.values():
-        link = cell.hyperlink
-        if link is not None and link.location:
-            mark = "#" if link.location.startswith("#") else ""
-            link.location = mark + rewrite(link.location.removeprefix("#"), None)
         value = cell.value
         if isinstance(value, ArrayFormula):
-            if edited:
+            if shift:
                 value.ref = shift.cell_range(value.ref) or value.ref
             value.text = rewrite(value.text or "", sheet.title)
         elif isinstance(value, DataTableFormula):
-            if edited:
+            if shift:
                 value.ref = shift.cell_range(value.ref) or value.ref
                 for name in ("r1", "r2"):
                     if getattr(value, name):
@@ -695,19 +820,17 @@ def _shift_ranges(ranges: MultiCellRange, shift: Shift) -> MultiCellRange:
     return MultiCellRange([CellRange(ref) for ref in moved if ref])
 
 
-def _rewrite_conditional_formats(
-    sheet: Any, shift: Shift, rewrite: _Rewrite, *, edited: bool
-) -> None:
+def _rewrite_conditional_formats(sheet: Any, shift: Shift | None, rewrite: _Rewrite) -> None:
     formats = sheet.conditional_formatting
     old = list(formats._cf_rules.items())
     formats._cf_rules.clear()
     for cf, rules in old:
-        sqref = _shift_ranges(cf.sqref, shift) if edited else cf.sqref
+        sqref = _shift_ranges(cf.sqref, shift) if shift else cf.sqref
         if not sqref.ranges:
             continue
         apply = (
             _anchored(cf.sqref, sqref, shift, sheet.title, rewrite)
-            if edited
+            if shift
             else lambda text: rewrite(text, sheet.title)
         )
         for rule in rules:
@@ -723,17 +846,15 @@ def _rewrite_conditional_formats(
         formats._cf_rules.setdefault(moved, []).extend(rules)
 
 
-def _rewrite_validations(
-    sheet: Worksheet, shift: Shift, rewrite: _Rewrite, *, edited: bool
-) -> None:
+def _rewrite_validations(sheet: Worksheet, shift: Shift | None, rewrite: _Rewrite) -> None:
     kept = []
     for dv in sheet.data_validations.dataValidation:
-        sqref = _shift_ranges(dv.sqref, shift) if edited else dv.sqref
+        sqref = _shift_ranges(dv.sqref, shift) if shift else dv.sqref
         if not sqref.ranges:
             continue
         apply = (
             _anchored(dv.sqref, sqref, shift, sheet.title, rewrite)
-            if edited
+            if shift
             else lambda text: rewrite(text, sheet.title)
         )
         for name in ("formula1", "formula2"):

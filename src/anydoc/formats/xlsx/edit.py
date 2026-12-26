@@ -11,7 +11,7 @@ from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
 from openpyxl.worksheet.cell_range import CellRange
 from openpyxl.worksheet.worksheet import Worksheet
 
-from anydoc.formats.xlsx.structure import shift_cells
+from anydoc.formats.xlsx.structure import rename_references, shift_cells
 
 _BAD_TITLE = re.compile(r"[\[\]:*?/\\]")
 MAX_TITLE = 31
@@ -26,21 +26,6 @@ def get_sheet(wb: Workbook, sheet: int | str) -> Worksheet:
     return cast(Worksheet, ws)
 
 
-_PLAIN_TITLE = re.compile(r"[^\W\d][\w.]*")
-_CELL_LIKE = re.compile(r"[A-Za-z]{1,3}\d+|[Rr]\d*[Cc]\d*|[Rr]|[Cc]")
-
-
-def sheet_ref(title: str) -> str:
-    """Return ``title`` as it is written before ``!`` in a formula, quoted when needed.
-
-    Names that start with a digit, contain spaces or symbols, or look like a cell
-    reference (``A1``, ``R1C1``) must be quoted; quotes inside the name are doubled.
-    """
-    if _PLAIN_TITLE.fullmatch(title) and not _CELL_LIKE.fullmatch(title):
-        return title
-    return "'" + title.replace("'", "''") + "'"
-
-
 def _pos(wb: Workbook, ws: Worksheet) -> int:
     return next(i for i, w in enumerate(wb.worksheets) if w is ws)
 
@@ -51,7 +36,7 @@ def check_title(wb: Workbook, title: str, *, ignore: Worksheet | None = None) ->
         raise ValueError(f"Invalid sheet name (1-{MAX_TITLE} chars, no edge quotes): {title!r}")
     if _BAD_TITLE.search(title):
         raise ValueError(f"Sheet name contains forbidden characters []:*?/\\ : {title!r}")
-    for ws in wb.worksheets:
+    for ws in [*wb.worksheets, *wb.chartsheets]:
         if ws is not ignore and ws.title.lower() == title.lower():
             raise ValueError(f"Sheet already exists: {title!r}")
 
@@ -71,21 +56,16 @@ def delete_sheet(wb: Workbook, sheet: int | str) -> None:
 
 
 def rename_sheet(wb: Workbook, sheet: int | str, title: str) -> None:
-    """Rename a sheet and rewrite formula references to it in the workbook."""
+    """Rename a sheet and rewrite every reference to it in the workbook."""
     ws = get_sheet(wb, sheet)
     check_title(wb, title, ignore=ws)
     old = ws.title
     if old == title:
         return
+    if old.lower() == title.lower():
+        ws.title = "_anydoc_tmp_"  # openpyxl would number a name that differs only in case
     ws.title = title
-    new_ref = f"{sheet_ref(title)}!"
-    quoted = re.escape(old.replace("'", "''"))
-    pattern = re.compile(rf"(?:'{quoted}'|(?<![\w'.]){re.escape(old)})!")
-    for other in wb.worksheets:
-        for row in other.iter_rows():
-            for cell in row:
-                if cell.data_type == "f" and isinstance(cell.value, str):
-                    cell.value = pattern.sub(lambda _m: new_ref, cell.value)
+    rename_references(wb, old, title)
 
 
 def copy_sheet(wb: Workbook, sheet: int | str, title: str) -> Worksheet:

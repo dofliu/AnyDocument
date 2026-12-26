@@ -18,7 +18,9 @@
   - 完成（2026-12-18）：新增 `anydoc.formats.dxf.fonts` 逐字元 CJK 後備字型（`ANYDOC_CJK_FONT` → matplotlib 已知 CJK 字族 → 常見安裝路徑），缺字以後備字型繪製並依大寫高度縮放；找不到時記錄警告並維持原行為。
 - [x] **T202 並行渲染使伺服器崩潰**：同一時間對 `GET /docs/{id}/render/{part}` 發出多個請求（瀏覽器檢視器同時載入頁面與縮圖時即會發生）會讓 `anydoc serve` 行程以 `corrupted double-linked list` 等記憶體錯誤崩潰（pypdfium2/PDFium 非執行緒安全，伺服器在執行緒池中並行呼叫）；影響：任何使用者可讓服務中斷（可用性/DoS），前端 E2E 偶發失敗（T111 報告所記錄的偶發失敗即此原因）。需讓所有 PDFium 呼叫（渲染、縮圖、OCR 前渲染、PDF→影像轉換等）以全域鎖序列化或改用行程隔離，並加回歸測試（多執行緒並行渲染同一/不同 PDF 不失敗）。selftest: `quality.concurrent_render`。相依：T101（由 2026-12-20 執行 T112a 時發現）
   - 完成（2026-12-21）：新增 `anydoc.formats.pdf.pdfium`（`PDFIUM_LOCK` 全域可重入鎖、`render_pages` 在鎖內開檔/渲染/複製影像/關閉所有原生物件），`PdfDocument.render_page`（檢視、縮圖、PDF→影像轉換）、OCR 前渲染、遮蔽全部改走此入口。
-- [ ] **T203 工作表改名時具名範圍等參照未更新**：`rename_sheet` 只改寫儲存格公式，具名範圍、圖表資料來源、條件式格式、資料驗證、陣列公式、表格公式、超連結與樞紐分析來源仍指向舊名稱；影響：以介面或 API 改名後，使用具名範圍的公式會計算錯誤、圖表失去資料。可沿用 `anydoc.formats.xlsx.structure` 走訪各處公式文字的方式。selftest: `sheet.xlsx.rename_references`。相依：T060（由 2026-12-25 自我測試發現）
+- [x] **T203 工作表改名時具名範圍等參照未更新**：`rename_sheet` 只改寫儲存格公式，具名範圍、圖表資料來源、條件式格式、資料驗證、陣列公式、表格公式、超連結與樞紐分析來源仍指向舊名稱；影響：以介面或 API 改名後，使用具名範圍的公式會計算錯誤、圖表失去資料。可沿用 `anydoc.formats.xlsx.structure` 走訪各處公式文字的方式。selftest: `sheet.xlsx.rename_references`。相依：T060（由 2026-12-25 自我測試發現）
+  - 完成（2026-12-26）：`anydoc.formats.xlsx.structure` 新增 `rename_references`／`rename_formula`，與插入/刪除列欄共用同一套走訪：儲存格與陣列公式、具名範圍（全域/工作表）、條件式格式、資料驗證、表格公式、圖表（含圖表工作表）、超連結、樞紐分析來源與樞紐分析圖來源；支援 `S1:S3!A1` 跨工作表範圍，字串常值與外部活頁簿參照不變更。
+- [ ] **T204 刪除工作表後參照未變成 `#REF!`**：`delete_sheet` 只移除工作表，其他工作表的公式、具名範圍、圖表、條件式格式、資料驗證等仍保留指向已刪除工作表的文字（如 `=Data!A1`）；影響：之後新增同名工作表時舊公式會悄悄改算新工作表的內容，與試算表軟體（參照變成 `#REF!`）不同，且輸出檔含指向不存在工作表的參照。可沿用 `anydoc.formats.xlsx.structure` 的 `_rewrite_workbook`；需處理 `S1:S3!A1` 端點被刪除時縮小範圍，以及工作表專屬具名範圍。selftest: `sheet.xlsx.delete_references`。相依：T060（由 2026-12-26 自我測試發現）
 
 ## Phase 0 — 專案基礎
 
