@@ -20,7 +20,9 @@
   - 完成（2026-12-21）：新增 `anydoc.formats.pdf.pdfium`（`PDFIUM_LOCK` 全域可重入鎖、`render_pages` 在鎖內開檔/渲染/複製影像/關閉所有原生物件），`PdfDocument.render_page`（檢視、縮圖、PDF→影像轉換）、OCR 前渲染、遮蔽全部改走此入口。
 - [x] **T203 工作表改名時具名範圍等參照未更新**：`rename_sheet` 只改寫儲存格公式，具名範圍、圖表資料來源、條件式格式、資料驗證、陣列公式、表格公式、超連結與樞紐分析來源仍指向舊名稱；影響：以介面或 API 改名後，使用具名範圍的公式會計算錯誤、圖表失去資料。可沿用 `anydoc.formats.xlsx.structure` 走訪各處公式文字的方式。selftest: `sheet.xlsx.rename_references`。相依：T060（由 2026-12-25 自我測試發現）
   - 完成（2026-12-26）：`anydoc.formats.xlsx.structure` 新增 `rename_references`／`rename_formula`，與插入/刪除列欄共用同一套走訪：儲存格與陣列公式、具名範圍（全域/工作表）、條件式格式、資料驗證、表格公式、圖表（含圖表工作表）、超連結、樞紐分析來源與樞紐分析圖來源；支援 `S1:S3!A1` 跨工作表範圍，字串常值與外部活頁簿參照不變更。
-- [ ] **T204 刪除工作表後參照未變成 `#REF!`**：`delete_sheet` 只移除工作表，其他工作表的公式、具名範圍、圖表、條件式格式、資料驗證等仍保留指向已刪除工作表的文字（如 `=Data!A1`）；影響：之後新增同名工作表時舊公式會悄悄改算新工作表的內容，與試算表軟體（參照變成 `#REF!`）不同，且輸出檔含指向不存在工作表的參照。可沿用 `anydoc.formats.xlsx.structure` 的 `_rewrite_workbook`；需處理 `S1:S3!A1` 端點被刪除時縮小範圍，以及工作表專屬具名範圍。selftest: `sheet.xlsx.delete_references`。相依：T060（由 2026-12-26 自我測試發現）
+- [x] **T204 刪除工作表後參照未變成 `#REF!`**：`delete_sheet` 只移除工作表，其他工作表的公式、具名範圍、圖表、條件式格式、資料驗證等仍保留指向已刪除工作表的文字（如 `=Data!A1`）；影響：之後新增同名工作表時舊公式會悄悄改算新工作表的內容，與試算表軟體（參照變成 `#REF!`）不同，且輸出檔含指向不存在工作表的參照。可沿用 `anydoc.formats.xlsx.structure` 的 `_rewrite_workbook`；需處理 `S1:S3!A1` 端點被刪除時縮小範圍，以及工作表專屬具名範圍。selftest: `sheet.xlsx.delete_references`。相依：T060（由 2026-12-26 自我測試發現）
+  - 完成（2026-12-27）：`anydoc.formats.xlsx.structure` 新增 `delete_references`／`delete_formula`，沿用同一套走訪：儲存格與陣列公式、具名範圍、條件式格式、資料驗證、表格公式、圖表、超連結的參照變成 `#REF!`；已刪除工作表上的表格（結構化參照）與專屬具名範圍一併失效；`S1:S3!A1` 端點被刪除時縮小為相鄰工作表；樞紐分析來源失效但保留快取資料，樞紐分析圖改為一般圖表。刪除唯一可見的工作表現在會被拒絕。
+- [ ] **T205 轉換測試依賴執行順序**：先執行 `tests/unit/core` 再執行 `tests/unit/server/test_conversions.py`、`test_conversion_parts.py`（例如 `pytest tests/unit/core tests/unit/server/test_conversions.py tests/unit/server/test_conversion_parts.py`）會有 5 項失敗，內建轉換器查不到（`No conversion path from csv to json`）；單獨執行 `test_conversions.py` 或完整套件的預設順序則通過。影響：無法只跑部分測試或平行分組執行，也可能掩蓋 `load_builtin_converters` 的載入狀態問題（`_loaded` 旗標與轉換圖內容不一致）。驗收：上述指令通過，且各測試檔可獨立及任意順序執行。自我測試不執行 pytest，故無對應 selftest 檢查。相依：T031（由 2026-12-27 執行 T204 時發現）
 
 ## Phase 0 — 專案基礎
 

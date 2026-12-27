@@ -197,7 +197,7 @@ class XlsxDocument:
         return int(self._wb.worksheets.index(ws))
 
     def delete_sheet(self, sheet: int | str) -> None:
-        """Delete a sheet (the last remaining sheet cannot be deleted)."""
+        """Delete a sheet (not the last visible one); references to it become ``#REF!``."""
         _edit.delete_sheet(self._wb, sheet)
         self._touch()
 

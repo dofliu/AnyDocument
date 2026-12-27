@@ -115,3 +115,32 @@ def test_libreoffice_recalculates_renamed_references(tmp_path: Path) -> None:
     out_dir.mkdir()
     csv = convert_with_libreoffice(path, "csv", out_dir)
     assert csv.read_text(encoding="utf-8").strip() == "15,15"
+
+
+@pytest.mark.requires("libreoffice")
+def test_libreoffice_recalculates_after_sheet_deletion(tmp_path: Path) -> None:
+    """Lost references are errors in another application and sheet spans still add up."""
+    from anydoc.external.libreoffice import convert_with_libreoffice
+
+    wb = Workbook()
+    calc: Any = wb.active
+    calc.title = "Calc"
+    calc["A1"] = "=IF(ISERROR(SUM(Data!A1:A2)),-1,1)"
+    calc["B1"] = "=IF(ISERROR(SUM(Total)),-1,1)"
+    calc["C1"] = "=SUM(Data:Last!A1)"
+    for value, title in enumerate(("Data", "Next", "Last"), 1):
+        wb.create_sheet(title)["A1"] = value
+    wb.defined_names["Total"] = DefinedName("Total", attr_text="Data!$A$1:$A$2")
+    path = tmp_path / "linked.xlsx"
+    wb.save(path)
+    DocumentEditor(path, "xlsx").apply(
+        [
+            {"op": "delete_sheet", "params": {"sheet": "Data"}},
+            {"op": "add_sheet", "params": {"title": "Data"}},
+        ]
+    )
+    assert load_workbook(path)["Calc"]["C1"].value == "=SUM(Next:Last!A1)"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    csv = convert_with_libreoffice(path, "csv", out_dir)
+    assert csv.read_text(encoding="utf-8").strip() == "-1,-1,5"

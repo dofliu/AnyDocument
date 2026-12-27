@@ -11,7 +11,7 @@ from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
 from openpyxl.worksheet.cell_range import CellRange
 from openpyxl.worksheet.worksheet import Worksheet
 
-from anydoc.formats.xlsx.structure import rename_references, shift_cells
+from anydoc.formats.xlsx.structure import delete_references, rename_references, shift_cells
 
 _BAD_TITLE = re.compile(r"[\[\]:*?/\\]")
 MAX_TITLE = 31
@@ -48,11 +48,19 @@ def add_sheet(wb: Workbook, title: str, index: int | None = None) -> Worksheet:
 
 
 def delete_sheet(wb: Workbook, sheet: int | str) -> None:
-    """Delete a sheet; a workbook must keep at least one sheet."""
+    """Delete a sheet; references to it become ``#REF!``.
+
+    A workbook must keep at least one visible sheet.
+    """
     ws = get_sheet(wb, sheet)
     if len(wb.worksheets) == 1:
         raise ValueError("Cannot delete the only sheet in a workbook")
+    others: list[Any] = [s for s in [*wb.worksheets, *wb.chartsheets] if s is not ws]
+    if all(s.sheet_state != "visible" for s in others):
+        raise ValueError("Cannot delete the only visible sheet in a workbook")
+    titles = [s.title for s in wb.worksheets]
     wb.remove(ws)
+    delete_references(wb, ws, titles)
 
 
 def rename_sheet(wb: Workbook, sheet: int | str, title: str) -> None:

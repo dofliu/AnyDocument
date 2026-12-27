@@ -1,4 +1,4 @@
-"""Keep every reference in a workbook valid when cells move or a sheet is renamed (T113c, T203).
+"""Keep every reference in a workbook valid when cells move or sheets change (T113c, T203, T204).
 
 openpyxl only moves cells. A spreadsheet application also rewrites everything that points
 at the moved cells: formulas on every sheet, defined names, merged ranges, row heights and
@@ -10,13 +10,14 @@ References to deleted cells become ``#REF!``. Edits that a spreadsheet applicati
 (cutting an array formula or a pivot table, removing a table's header row, pushing content
 off the sheet) raise ``ValueError`` before anything is changed.
 
-:func:`rename_references` walks the same places when a sheet gets a new name.
+:func:`rename_references` walks the same places when a sheet gets a new name, and
+:func:`delete_references` when a sheet has been deleted.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from copy import copy
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -296,6 +297,88 @@ def rename_formula(text: str, old: str, new: str, titles: Collection[str] = ()) 
     return _SHEET_PREFIX_RE.sub(replace, text)
 
 
+# Like _SHEET_PREFIX_RE, but with what follows the sheet name: a cell, a range, a name or
+# an error. Function calls (``Macros!Run(1)``) have no target and are left alone.
+_SHEET_TARGET_RE = re.compile(
+    rf"""
+    "(?:[^"]|"")*"                                      # string literal
+  | (?:
+        '(?P<quoted>(?:[^']|'')+)'
+      | (?P<book>\[[^\[\]]+\])?(?P<first>[\w.]+)(?::(?P<last>[\w.]+))?
+    )!
+    (?P<target>
+        \#[A-Za-z/0]+[!?]?
+      | \$?[A-Za-z]{{1,3}}\$?[0-9]+:\$?[A-Za-z]{{1,3}}\$?[0-9]+(?![\w.(!\\?\[])
+      | \$?[A-Za-z]{{1,3}}:\$?[A-Za-z]{{1,3}}(?![\w.(!\\?\[])
+      | \$?[0-9]+:\$?[0-9]+(?![\w.(!\\?\[])
+      | [$\w.\\?]++(?:{_BRACKETS})?(?!\()
+    )?
+  | (?P<table>[\w.\\]+){_BRACKETS}                      # structured reference
+  | {_BRACKETS}
+  | \#[A-Za-z/0]+[!?]?                                  # error literal
+  | (?P<name>[\w.\\?]++)(?!\()                         # name, number or table
+  | [\w.\\?]+                                           # function
+    """,
+    re.VERBOSE,
+)
+_REF_ERROR_RANGE = re.compile(rf'"(?:[^"]|"")*"|{REF_ERROR}(?::{REF_ERROR})+')
+
+
+def delete_formula(
+    text: str, sheet: str, titles: Sequence[str] = (), tables: Collection[str] = ()
+) -> str:
+    """Replace the references to the deleted ``sheet`` in formula text by ``#REF!``.
+
+    ``titles`` are the sheet names in tab order, still with ``sheet``: a span such as
+    ``S1:S3!A1`` that starts or ends at the deleted sheet shrinks to its neighbour.
+    ``tables`` are the lower-case names of the tables that were on the sheet. String
+    literals and references to other workbooks are left alone.
+    """
+    target = sheet.lower()
+    order = [t.lower() for t in titles]
+
+    def span(first: str, last: str) -> str | None:
+        """New prefix of a sheet span, or ``None`` when no sheet of it is left."""
+        names = [first.lower(), last.lower()]
+        if names[0] == names[1] or any(n not in order for n in names):
+            return None
+        ends = [order.index(n) for n in names]
+        step = 1 if ends[0] < ends[1] else -1
+        ends = [ends[0] + step, ends[1]] if names[0] == target else [ends[0], ends[1] - step]
+        new = [titles[i] for i in ends]
+        if new[0] == new[1]:
+            return f"{sheet_ref(new[0])}!"
+        if all(sheet_ref(t) == t for t in new):
+            return ":".join(new) + "!"
+        return "'" + ":".join(new).replace("'", "''") + "'!"
+
+    def replace(m: re.Match[str]) -> str:
+        if (m["table"] or m["name"] or "").lower() in tables:
+            return REF_ERROR
+        rest = m["target"]
+        if rest is None or m["book"]:
+            return m[0]
+        if m["quoted"]:
+            names = m["quoted"].replace("''", "'").split(":")
+            if "[" in m["quoted"]:
+                return m[0]
+        else:
+            names = [m["first"], m["last"]] if m["last"] else [m["first"]]
+        if target not in (n.lower() for n in names):
+            return m[0]
+        if len(names) == 1:
+            return REF_ERROR
+        first, last = names[0], names[-1]
+        if not m["quoted"] and (first.lower() not in order or _CELL_LIKE.fullmatch(first)):
+            # The range operator, as in ``A1:Data!B2``.
+            return f"{first}:{REF_ERROR}" if last.lower() == target else m[0]
+        prefix = span(first, last)
+        return REF_ERROR if prefix is None else prefix + rest
+
+    new = _SHEET_TARGET_RE.sub(replace, text)
+    return _REF_ERROR_RANGE.sub(lambda m: m[0] if m[0][0] == '"' else REF_ERROR, new)
+
+
 # ---------------------------------------------------------------------------
 # Whole-sheet operation
 # ---------------------------------------------------------------------------
@@ -355,14 +438,51 @@ def rename_references(wb: Any, old: str, new: str) -> None:
     _rewrite_links(wb, rename_link)
     for sheet in wb.worksheets:
         for pivot in sheet._pivots:
-            _rename_pivot_source(pivot.cache.cacheSource, old, new)
+            for source in _pivot_sources(pivot.cache.cacheSource):
+                if (source.sheet or "").lower() == old.lower():
+                    source.sheet = new
     for sheet in [*wb.worksheets, *wb.chartsheets]:
         for chart in sheet._charts:
-            source = chart.pivotSource
-            m = _PIVOT_CHART_SOURCE.fullmatch(source.name) if source is not None else None
-            if m and m["title"].replace("''", "'").lower() == old.lower():
+            if _pivot_chart_sheet(chart) == old.lower():
+                m = _PIVOT_CHART_SOURCE.fullmatch(chart.pivotSource.name)
+                assert m is not None
                 name = new.replace("'", "''") if m["quote"] else new
-                source.name = f"{m['book']}{m['quote']}{name}{m['quote']}!{m['pivot']}"
+                chart.pivotSource.name = f"{m['book']}{m['quote']}{name}{m['quote']}!{m['pivot']}"
+
+
+def delete_references(wb: Any, ws: Any, titles: Sequence[str]) -> None:
+    """Turn everything that refers to the deleted sheet ``ws`` into ``#REF!``.
+
+    ``ws`` is no longer in the workbook; ``titles`` are the worksheet names in tab order
+    from before the deletion. Pivot tables on other sheets keep their cached data but lose
+    their source, and charts of a deleted pivot table become ordinary charts.
+    """
+    old = ws.title.lower()
+    tables = {table.displayName.lower() for table in ws.tables.values()}
+
+    def rewrite(text: str, home: str | None, absolute_only: bool = False) -> str:
+        return delete_formula(text, ws.title, titles, tables)
+
+    def delete_link(location: str) -> str:
+        title, mark, _ = location.rpartition("!")
+        if mark and title.lower() == old:  # links may omit the quotes of a name
+            return REF_ERROR
+        return location if _UNQUOTED_LINK.fullmatch(title) else rewrite(location, None)
+
+    _rewrite_workbook(wb, rewrite)
+    _rewrite_links(wb, delete_link)
+    for sheet in wb.worksheets:
+        for pivot in sheet._pivots:
+            for source in _pivot_sources(pivot.cache.cacheSource):
+                if (source.sheet or "").lower() == old:
+                    source.sheet = REF_ERROR
+                elif not source.sheet and (source.name or "").lower() in tables:
+                    source.name = REF_ERROR
+    for sheet in [*wb.worksheets, *wb.chartsheets]:
+        for chart in sheet._charts:
+            if _pivot_chart_sheet(chart) == old:
+                chart.pivotSource = None
+                chart.pivotFormats = ()
 
 
 # A link to a sheet whose name should have been quoted, such as ``My Data!A1``.
@@ -373,13 +493,19 @@ _PIVOT_CHART_SOURCE = re.compile(
 )
 
 
-def _rename_pivot_source(cache_source: Any, old: str, new: str) -> None:
+def _pivot_chart_sheet(chart: Any) -> str | None:
+    """Lower-case name of the sheet with the pivot table that ``chart`` shows, if any."""
+    source = chart.pivotSource
+    m = _PIVOT_CHART_SOURCE.fullmatch(source.name) if source is not None else None
+    return m["title"].replace("''", "'").lower() if m else None
+
+
+def _pivot_sources(cache_source: Any) -> list[Any]:
+    """The worksheet ranges or names that a pivot cache was read from."""
     sources = [cache_source.worksheetSource]
     if cache_source.consolidation is not None:
         sources += cache_source.consolidation.rangeSets or ()
-    for source in sources:
-        if source is not None and (source.sheet or "").lower() == old.lower():
-            source.sheet = new
+    return [source for source in sources if source is not None]
 
 
 def _check(ws: Any, shift: Shift) -> None:
@@ -756,7 +882,11 @@ def _rewrite_links(wb: Any, rewrite: Callable[[str], str]) -> None:
                 mark = "#" if link.location.startswith("#") else ""
                 link.location = mark + rewrite(link.location.removeprefix("#"))
             if link.target and link.target.startswith("#"):
-                link.target = "#" + rewrite(link.target[1:])
+                location = rewrite(link.target[1:])
+                if location == REF_ERROR:  # "##REF!" is not a valid relationship target
+                    link.location, link.target, link.id = location, None, None
+                else:
+                    link.target = "#" + location
 
 
 def _rewrite_cells(sheet: Worksheet, shift: Shift | None, rewrite: _Rewrite) -> None:
