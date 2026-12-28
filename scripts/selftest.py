@@ -635,7 +635,7 @@ def main() -> int:
     out: Path = args.out
     out.mkdir(parents=True, exist_ok=True)
 
-    samples = generate_all()
+    samples = generate_all(out / "samples")  # not shared with a pytest run
     with tempfile.TemporaryDirectory(prefix="anydoc-selftest-") as storage:
         with api_server(Path(storage)) as base, httpx.Client(base_url=base, timeout=300) as client:
             t = SelfTest(client, out)

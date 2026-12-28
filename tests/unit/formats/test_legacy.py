@@ -27,15 +27,14 @@ def _handlers() -> None:
 
 
 @pytest.fixture(scope="module")
-def legacy_files(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+def legacy_files(
+    tmp_path_factory: pytest.TempPathFactory, generated_samples: dict[str, Path]
+) -> dict[str, Path]:
     """Create real .doc/.xls/.ppt files by converting generated OOXML samples."""
-    from tests.fixtures.generate import generate_all
-
-    samples = generate_all()
     out = tmp_path_factory.mktemp("legacy")
     files: dict[str, Path] = {}
     for new, old in (("doc", "docx"), ("xls", "xlsx"), ("ppt", "pptx")):
-        files[new] = convert_with_libreoffice(samples[old], new, out)
+        files[new] = convert_with_libreoffice(generated_samples[old], new, out)
     return files
 
 

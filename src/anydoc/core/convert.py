@@ -6,7 +6,7 @@ import heapq
 import itertools
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -59,6 +59,17 @@ class ConversionGraph:
             raise ValueError("converter cost must be positive")
         self._edges.append(converter)
         return converter
+
+    def add_missing(self, converters: Iterable[Converter]) -> int:
+        """Add the given converters that are not on the graph yet; return how many were added.
+
+        Converters are compared by identity. They become visible to concurrent path searches
+        all at once, never as a partially filled graph.
+        """
+        present = {id(c) for c in self._edges}
+        new = [c for c in converters if id(c) not in present]
+        self._edges.extend(new)
+        return len(new)
 
     def register(
         self,

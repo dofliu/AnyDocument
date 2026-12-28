@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from anydoc.converters.docx_text import (
     docx_to_html,
     docx_to_markdown,
@@ -41,6 +43,7 @@ from anydoc.converters.tabular import (
     xlsx_to_json,
 )
 from anydoc.converters.thumbnail import THUMBNAIL_FORMATS, make_thumbnail, render_preview
+from anydoc.core.convert import ConversionGraph, Converter, graph
 
 __all__ = [
     "IMAGE_FORMATS",
@@ -78,17 +81,25 @@ __all__ = [
     "xlsx_to_json",
 ]
 
-_loaded = False
+_load_lock = threading.Lock()
+_builtins: tuple[Converter, ...] = ()
 
 
 def load_builtin_converters() -> None:
-    """Register all built-in converters on the global graph (idempotent)."""
-    global _loaded
-    if _loaded:
-        return
-    _loaded = True
-    register_office_pdf()
-    register_pdf_image()
-    register_image()
-    register_docx_text()
-    register_tabular()
+    """Make sure all built-in converters are on the global graph (idempotent, thread-safe).
+
+    What is loaded is decided by the graph's content, not by a flag: built-in converters missing
+    from the graph are added again. When this returns, every one of them is available, also when
+    another thread started loading first.
+    """
+    global _builtins
+    with _load_lock:
+        if not _builtins:
+            staging = ConversionGraph()
+            register_office_pdf(staging)
+            register_pdf_image(staging)
+            register_image(staging)
+            register_docx_text(staging)
+            register_tabular(staging)
+            _builtins = tuple(staging.converters())
+        graph.add_missing(_builtins)

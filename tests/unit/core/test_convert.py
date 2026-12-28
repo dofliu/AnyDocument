@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 import anydoc
 from anydoc.cli import app
+from anydoc.converters import load_builtin_converters
 from anydoc.core.convert import ConversionGraph, ConversionPathError, Converter, graph
 from anydoc.core.errors import UnsupportedFormatError
 from anydoc.external import tools
@@ -134,6 +135,7 @@ def test_convert_step_without_output_fails(tmp_path: Path) -> None:
 @pytest.fixture
 def text_graph() -> Iterator[ConversionGraph]:
     """Temporarily register txt->md edges on the global graph."""
+    load_builtin_converters()  # so that the snapshot restored below includes them
     saved = graph.converters()
     graph.add(Converter("txt", "markdown", _append("\n"), name="txt2md"))
     yield graph

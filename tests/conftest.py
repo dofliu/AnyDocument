@@ -11,9 +11,9 @@ from tests.fixtures.generate import SAMPLES, generate_all
 
 
 @pytest.fixture(scope="session")
-def generated_samples() -> dict[str, Path]:
-    """Generate all sample files once per session."""
-    return generate_all()
+def generated_samples(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Generate all sample files once per session, in a directory no other run writes to."""
+    return generate_all(tmp_path_factory.mktemp("samples"))
 
 
 @pytest.fixture

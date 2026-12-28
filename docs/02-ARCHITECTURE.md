@@ -97,6 +97,8 @@ class FormatHandler(ABC):
 ## 4. 轉換圖
 
 - 每個轉換器宣告 `(src_format, dst_format, cost, requires_external)`。
+- 內建轉換器由 `anydoc.converters.load_builtin_converters()` 載入全域轉換圖：以圖的實際內容判斷缺少哪些並補上（不靠旗標），
+  先在暫存圖註冊完成再於鎖內一次加入，並行呼叫者不會看到只註冊一半的圖（T205）。
 - `ConversionGraph.find_path(src, dst)` 以 Dijkstra 找最低成本路徑，跳過外部工具不存在的邊。
 - 例：`dwg → dxf (ODA) → svg (ezdxf) → png (cairosvg)`；`pptx → pdf (LibreOffice) → png (pdfium)`。
 
