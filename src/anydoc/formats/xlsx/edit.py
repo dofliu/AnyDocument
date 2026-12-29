@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import Any, cast
 
 from openpyxl import Workbook
+from openpyxl.cell.cell import MergedCell
 from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
 from openpyxl.worksheet.cell_range import CellRange
 from openpyxl.worksheet.worksheet import Worksheet
@@ -96,8 +97,19 @@ def move_sheet(wb: Workbook, sheet: int | str, index: int) -> None:
 
 
 def set_cell(ws: Worksheet, coordinate: str, value: Any) -> None:
-    """Write one cell; strings starting with ``=`` become formulas, ``None`` clears it."""
-    ws[_norm(coordinate)].value = value
+    """Write one cell; strings starting with ``=`` become formulas, ``None`` clears it.
+
+    A cell covered by a merged range (not its top-left cell) raises ``ValueError``.
+    """
+    _writable(ws, ws[_norm(coordinate)]).value = value
+
+
+def _writable(ws: Worksheet, cell: Any) -> Any:
+    """Return ``cell``; raise ``ValueError`` when a merged range covers it."""
+    if isinstance(cell, MergedCell):
+        merged = next((r.coord for r in ws.merged_cells.ranges if cell.coordinate in r), "?")
+        raise ValueError(f"Cell {cell.coordinate} is covered by merged range {merged}")
+    return cell
 
 
 def set_range(ws: Worksheet, top_left: str, rows: Sequence[Sequence[Any]]) -> str:
@@ -108,7 +120,7 @@ def set_range(ws: Worksheet, top_left: str, rows: Sequence[Sequence[Any]]) -> st
     for r, values in enumerate(rows):
         width = max(width, len(values))
         for c, value in enumerate(values):
-            ws.cell(row=row0 + r, column=col0 + c).value = value
+            _writable(ws, ws.cell(row=row0 + r, column=col0 + c)).value = value
     if not rows or width == 0:
         return f"{top_left.upper()}:{top_left.upper()}"
     end = ws.cell(row=row0 + len(rows) - 1, column=col0 + width - 1).coordinate
@@ -120,6 +132,8 @@ def clear_range(ws: Worksheet, cell_range: str) -> int:
     n = 0
     for row in ws[_norm(cell_range)] if ":" in cell_range else [[ws[_norm(cell_range)]]]:
         for cell in row:
+            if isinstance(cell, MergedCell):
+                continue  # covered by a merge: never holds a value
             if cell.value is not None:
                 n += 1
             cell.value = None

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mountApp, type MountedApp } from "../src/app";
 import { ApiKeyStore } from "../src/config";
-import { cellName, parseCellName, parseRange, parseSelection, rangeOf } from "../src/spreadsheet-model";
+import { cellName, columnIndex, inRange, intersects, parseCellName, parseRange, parseSelection, rangeOf } from "../src/spreadsheet-model";
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -16,6 +16,7 @@ interface FakeSheet {
   /** Formatting by cell name. */
   styles?: Map<string, Record<string, unknown>>;
   widths?: Record<string, number>;
+  merged?: string[];
 }
 
 /** A fake API holding sheets of cells and a version history like the real server. */
@@ -38,7 +39,7 @@ class FakeServer {
   }
 
   private snapshot(): FakeSheet[] {
-    return this.sheets.map((s) => ({ ...s, cells: new Map(s.cells), styles: new Map(s.styles), widths: { ...s.widths } }));
+    return this.sheets.map((s) => ({ ...s, cells: new Map(s.cells), styles: new Map(s.styles), widths: { ...s.widths }, merged: [...(s.merged ?? [])] }));
   }
 
   private result(ops: string[]): Response {
@@ -107,6 +108,31 @@ class FakeServer {
           sheet.cells.delete(key);
         }
       }
+    } else if (op.op === "merge_cells") {
+      const range = parseRange(op.params.range as string)!;
+      sheet.merged = [...(sheet.merged ?? []), op.params.range as string];
+      for (const key of [...sheet.cells.keys()]) {
+        const pos = parseCellName(key)!;
+        if (inRange(range, pos) && (pos.row !== range.top || pos.col !== range.left)) sheet.cells.delete(key);
+      }
+    } else if (op.op === "unmerge_cells") {
+      const range = parseRange(op.params.range as string)!;
+      sheet.merged = (sheet.merged ?? []).filter((ref) => !intersects(parseRange(ref)!, range));
+    } else if (/^(insert|delete)_(rows|cols)$/.test(op.op)) {
+      const [action, axis] = op.op.split("_");
+      const at = axis === "rows" ? (op.params.at as number) : columnIndex(op.params.at as string)!;
+      const amount = op.params.amount as number;
+      const moved = new Map<string, Value>();
+      for (const [key, value] of sheet.cells) {
+        const pos = parseCellName(key)!;
+        const field = axis === "rows" ? "row" : "col";
+        if (pos[field] >= at) {
+          if (action === "delete" && pos[field] < at + amount) continue;
+          pos[field] += action === "insert" ? amount : -amount;
+        }
+        moved.set(cellName(pos), value);
+      }
+      sheet.cells = moved;
     } else throw new Error(`unknown op ${op.op}`);
   }
 
@@ -156,6 +182,7 @@ class FakeServer {
             dimensions: rows ? `A1:${String.fromCharCode(64 + columns)}${rows}` : null,
             rows,
             columns,
+            merged: s.merged ?? [],
             column_widths: { ...(index === 0 ? { A: 20 } : {}), ...s.widths },
           };
         }),
@@ -978,5 +1005,182 @@ describe("rows, columns and formatting", () => {
     expect(server.edits).toHaveLength(0);
     mouse(head("B"), "mousedown");
     expect(view().dataset.selection).toBe("B:B");
+  });
+});
+
+describe("inserting, deleting and merging", () => {
+  const head = (col: number) => root.querySelector<HTMLElement>(`thead th[data-col="${col}"]`)!;
+  const rowHead = (row: number) =>
+    [...root.querySelectorAll<HTMLElement>("th.row-head")].find((th) => th.textContent === String(row))!;
+  const menuText = () => [...tid("cell-menu").querySelectorAll("button")].map((b) => b.textContent);
+  const missing = (name: string) => {
+    const pos = parseCellName(name)!;
+    return root.querySelector(`td[data-row="${pos.row}"][data-col="${pos.col}"]`) === null;
+  };
+
+  it("inserts and deletes rows from the row header menu", async () => {
+    await mount();
+    await ready();
+    mouse(rowHead(2), "contextmenu", { button: 2 });
+    expect(view().dataset.selection).toBe("2:2");
+    expect(menuText()).toEqual(["在上方插入 1 列", "刪除 1 列"]);
+    tid("cell-menu-insert-rows").click();
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "insert_rows", params: { sheet: 0, at: 2, amount: 1 } }]);
+    await vi.waitFor(() => expect(td("B3").textContent).toBe("4"));
+    expect(tid("sheet-undo").title).toBe("復原：插入列");
+
+    // Several selected rows: a right click inside keeps the selection.
+    mouse(rowHead(1), "mousedown");
+    mouse(rowHead(2), "mousedown", { shiftKey: true });
+    mouse(rowHead(2), "contextmenu", { button: 2 });
+    expect(view().dataset.selection).toBe("1:2");
+    expect(menuText()).toEqual(["在上方插入 2 列", "刪除 2 列"]);
+    tid("cell-menu-delete-rows").click();
+    await idle(2);
+    expect(server.edits[1]).toEqual([{ op: "delete_rows", params: { sheet: 0, at: 1, amount: 2 } }]);
+    await vi.waitFor(() => expect(td("B1").textContent).toBe("4"));
+    tid("sheet-undo").click();
+    await idle(1);
+    await vi.waitFor(() => expect(td("B1").textContent).toBe("3"));
+  });
+
+  it("inserts and deletes columns; a right click outside the selection moves it", async () => {
+    await mount();
+    await ready();
+    mouse(head(1), "mousedown");
+    mouse(head(2), "contextmenu", { button: 2 });
+    expect(view().dataset.selection).toBe("B:B");
+    expect(menuText()).toEqual(["在左側插入 1 欄", "刪除 1 欄"]);
+    tid("cell-menu-insert-cols").click();
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "insert_cols", params: { sheet: 0, at: "B", amount: 1 } }]);
+    mouse(head(1), "contextmenu", { button: 2 });
+    tid("cell-menu-delete-cols").click();
+    await idle(2);
+    expect(server.edits[1]).toEqual([{ op: "delete_cols", params: { sheet: 0, at: "A", amount: 1 } }]);
+  });
+
+  it("opens the cell menu on cells and with the menu key, and closes it with Escape", async () => {
+    await mount();
+    await ready();
+    mouse(td("B2"), "mousedown");
+    mouse(td("C3"), "mousedown", { shiftKey: true });
+    mouse(td("C3"), "contextmenu", { button: 2 });
+    expect(menuText()).toEqual(["在上方插入 2 列", "刪除 2 列", "在左側插入 2 欄", "刪除 2 欄", "合併儲存格"]);
+    expect(document.activeElement).toBe(tid("cell-menu-insert-rows"));
+    key(tid("cell-menu"), "ArrowUp");
+    expect(document.activeElement).toBe(tid("cell-menu-merge"));
+    key(tid("cell-menu"), "Escape");
+    expect(root.querySelector('[data-testid="cell-menu"]')).toBeNull();
+    expect(document.activeElement).toBe(grid());
+    mouse(td("A5"), "contextmenu", { button: 2 });
+    expect(view().dataset.selection).toBe("A5");
+    mouse(document.body, "mousedown");
+    expect(root.querySelector('[data-testid="cell-menu"]')).toBeNull();
+    mouse(grid(), "contextmenu", { button: 0 });
+    expect(menuText()).toHaveLength(4); // one cell cannot be merged
+    expect(server.edits).toEqual([]);
+  });
+
+  it("commits an open editor before the menu acts, and shows why the server refuses", async () => {
+    await mount();
+    await ready();
+    mouse(td("A5"), "mousedown");
+    key(grid(), "x");
+    mouse(rowHead(1), "contextmenu", { button: 2 });
+    await idle(1);
+    expect(server.sheets[0]!.cells.get("A5")).toBe("x");
+    server.failEdit = json({ error: { code: "invalid_operation", message: "Operation 0: cannot split array formula" } }, 400);
+    mouse(rowHead(1), "contextmenu", { button: 2 });
+    tid("cell-menu-delete-rows").click();
+    await vi.waitFor(() => expect(root.textContent).toContain("cannot split array formula"));
+    await idle(1);
+    expect(td("A1").textContent).toBe("名稱");
+  });
+
+  it("merges a range, warns about dropped values and splits it again", async () => {
+    await mount();
+    await ready();
+    expect(tid<HTMLButtonElement>("sheet-merge").disabled).toBe(true);
+    mouse(td("A1"), "mousedown");
+    mouse(td("B2"), "mousedown", { shiftKey: true });
+    expect(tid<HTMLButtonElement>("sheet-merge").disabled).toBe(false);
+    tid("sheet-merge").click();
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "merge_cells", params: { sheet: 0, range: "A1:B2" } }]);
+    expect(root.textContent).toContain("只保留左上角儲存格的值");
+    await vi.waitFor(() => expect(td("A1").textContent).toBe("名稱"));
+    expect([td("A1").rowSpan, td("A1").colSpan]).toEqual([2, 2]);
+    expect(["B1", "A2", "B2"].every(missing)).toBe(true);
+    expect(view().dataset.selection).toBe("A1:B2");
+    expect(tid<HTMLInputElement>("sheet-name-box").value).toBe("A1");
+    expect(tid("sheet-merge").getAttribute("aria-pressed")).toBe("true");
+    expect(tid("sheet-merge").title).toBe("取消合併儲存格");
+
+    tid("sheet-merge").click();
+    await idle(2);
+    expect(server.edits[1]).toEqual([{ op: "unmerge_cells", params: { sheet: 0, range: "A1:B2" } }]);
+    expect(td("A1").rowSpan).toBe(1);
+    expect(missing("B2")).toBe(false);
+    expect(view().dataset.selection).toBe("A1:B2");
+    expect(view().dataset.active).toBe("A1");
+  });
+
+  it("treats merged cells as one cell when moving, selecting and editing", async () => {
+    const sheets = defaultSheets();
+    sheets[0]!.merged = ["B4:C6"];
+    await mount("xlsx", sheets);
+    await ready();
+    mouse(td("B4"), "mousedown");
+    expect(view().dataset.selection).toBe("B4:C6");
+    key(grid(), "ArrowRight");
+    expect(view().dataset.active).toBe("D4");
+    key(grid(), "ArrowDown");
+    key(grid(), "ArrowLeft");
+    expect(view().dataset.active).toBe("B4");
+    key(grid(), "ArrowDown");
+    expect(view().dataset.active).toBe("B7");
+    // A range touching the merge grows to cover it.
+    mouse(td("A5"), "mousedown");
+    mouse(td("B4"), "mousedown", { shiftKey: true });
+    expect(view().dataset.selection).toBe("A4:C6");
+    expect(td("B4").classList.contains("selected")).toBe(true);
+    // The name box accepts a covered cell; typing writes the top-left one.
+    const box = tid<HTMLInputElement>("sheet-name-box");
+    box.value = "C6";
+    key(box, "Enter");
+    expect(view().dataset.active).toBe("B4");
+    key(grid(), "9");
+    expect(td("B4").contains(tid("sheet-editor"))).toBe(true);
+    key(tid("sheet-editor"), "Enter");
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "set_cell", params: { sheet: 0, cell: "B4", value: 9 } }]);
+    expect(view().dataset.active).toBe("B7");
+  });
+
+  it("shows merged cells but offers no menu for read-only formats", async () => {
+    const sheets = defaultSheets();
+    sheets[0]!.merged = ["A4:C4"];
+    await mount("ods", sheets);
+    await ready();
+    expect(td("A4").colSpan).toBe(3);
+    mouse(rowHead(1), "contextmenu", { button: 2 });
+    expect(root.querySelector('[data-testid="cell-menu"]')).toBeNull();
+  });
+
+  it("loads and shows the value of a merge that starts above the rendered rows", async () => {
+    const sheets = defaultSheets();
+    sheets[0]!.merged = ["A5:A400"];
+    sheets[0]!.cells.set("A5", "高");
+    sheets[0]!.cells.set("B400", 1);
+    await mount("xlsx", sheets);
+    await ready();
+    grid().scrollTop = 24 * 250;
+    grid().dispatchEvent(new Event("scroll"));
+    await vi.waitFor(() => expect(td("B251").textContent).toBe(""));
+    expect(td("A5").textContent).toBe("高");
+    expect(td("A5").parentElement!.dataset.row).not.toBe("5");
+    expect(missing("A251")).toBe(true);
   });
 });

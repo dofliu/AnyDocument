@@ -429,6 +429,17 @@ def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
         "xlsx 工作表改名後公式與具名範圍的計算結果",
         lambda: edit_keeps_results(t, rename, [15, 15]),
     )
+    # Clearing a merged range leaves its dependants at the sum of the other cells.
+    merged = [
+        {"op": "merge_cells", "params": {"sheet": "Data", "range": "A1:B2"}},
+        {"op": "clear_range", "params": {"sheet": "Data", "range": "A1:B2"}},
+    ]
+    t.check(
+        "sheet.xlsx.clear_merged",
+        "試算表查詢",
+        "xlsx 合併範圍可清除內容",
+        lambda: edit_keeps_results(t, merged, [12, 12]),
+    )
     # A new sheet that reuses a deleted sheet's name must not revive the old references.
     delete = [
         {"op": "delete_sheet", "params": {"sheet": "Data"}},

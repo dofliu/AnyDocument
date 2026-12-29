@@ -1,7 +1,8 @@
 /**
  * Spreadsheet view (T113): a virtualised cell grid with column/row headers, sheet
  * tabs (add, rename, copy, move, delete), a name box and formula bar, cell editing,
- * a formatting toolbar, column resizing and undo/redo.
+ * a formatting toolbar, column resizing, merged cells, inserting/deleting rows and
+ * columns (context menu) and undo/redo.
  *
  * Cells come from `GET /docs/{id}/cells` in blocks of rows; sheets from
  * `GET /docs/{id}/sheets`. Editing (XLSX only) sends operations such as `set_cell`,
@@ -16,6 +17,7 @@ import { h } from "../dom";
 import {
   alignmentOf,
   alignsRight,
+  anchorCell,
   blockOf,
   blockRange,
   BLOCK_ROWS,
@@ -34,23 +36,29 @@ import {
   MAX_COLUMN_PX,
   MAX_GRID_COLUMNS,
   MAX_ROW,
+  mergedRanges,
+  mergeLayout,
+  mergeLosesValues,
+  mergeOperation,
   MIN_COLUMN_PX,
   movedSheetIndex,
-  moveSelection,
+  moveOverMerges,
   newSheetName,
   NUMBER_FORMATS,
   parseSelection,
   rangeName,
-  rangeOf,
   ROW_HEIGHT,
   selectCell,
+  selectedRange,
   selectSpan,
   sheetNameError,
+  structureOperations,
   visibleRows,
   visibleSheets,
   writeOperation,
   type Alignment,
   type CellPos,
+  type CellRange,
   type FormatChange,
   type SheetSelection,
 } from "../spreadsheet-model";
@@ -76,6 +84,12 @@ const OPERATION_LABELS: Readonly<Record<string, string>> = {
   set_alignment: "對齊",
   set_number_format: "數值格式",
   set_column_width: "調整欄寬",
+  insert_rows: "插入列",
+  delete_rows: "刪除列",
+  insert_cols: "插入欄",
+  delete_cols: "刪除欄",
+  merge_cells: "合併儲存格",
+  unmerge_cells: "取消合併",
 };
 
 function describeOperations(operations: readonly string[]): string {
@@ -97,6 +111,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   let selection: SheetSelection = selectCell({ row: 1, col: 1 });
   let extent = { rows: 100, columns: 26 };
   let widths: number[] = [];
+  let merges: CellRange[] = [];
   let cells = new Map<string, CellData>();
   const blocks = new Map<number, Promise<void>>();
   let editing: { pos: CellPos; mode: EditMode } | null = null;
@@ -147,6 +162,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     { attrs: { "aria-label": "數值格式", title: "數值格式", "data-testid": "sheet-number-format" } },
     ...NUMBER_FORMATS.map(({ code, label }) => h("option", { text: label, attrs: { value: code } })),
   );
+  const mergeButton = button("合併", "sheet-merge", "合併儲存格");
   const customFormat = h("option", { attrs: { value: "" } });
   const formatBar = h(
     "div",
@@ -154,6 +170,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     h("div", { class: "tool-group" }, boldButton, italicButton),
     h("div", { class: "tool-group" }, fillButton, fillColor, noFillButton),
     h("div", { class: "tool-group" }, ...Object.values(alignButtons)),
+    h("div", { class: "tool-group" }, mergeButton),
     h("div", { class: "tool-group" }, formatSelect),
   );
   formatBar.hidden = true;
@@ -208,8 +225,14 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   const sheet = (): SheetInfo | undefined => sheets.find((s) => s.index === sheetIndex);
   const cellAt = (pos: CellPos): CellData | undefined => cells.get(cellName(pos));
 
+  /** The selected range; merged cells are always covered whole. */
+  const selected = (): CellRange => selectedRange(selection, merges);
+  /** The active cell: the one holding the value when the cursor is on merged cells. */
+  const active = (): CellPos => anchorCell(merges, selection.focus);
+
   function computeLayout(): void {
     const current = sheet();
+    merges = mergedRanges(current);
     extent = current ? gridExtent(current, selection.focus) : { rows: 100, columns: 26 };
     const declared = current?.column_widths ?? {};
     widths = Array.from({ length: extent.columns }, (_, i) => columnPx(declared[columnLetter(i + 1)]));
@@ -262,7 +285,9 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     const { first, last } = visibleRows(scroller.scrollTop, viewportHeight(), extent.rows);
     if (!force && first === renderedRows.first && last === renderedRows.last) return;
     renderedRows = { first, last };
-    const range = rangeOf(selection);
+    const range = selected();
+    const cursor = active();
+    const layout = mergeLayout(merges, first, last, extent.columns);
     const rows: HTMLTableRowElement[] = [];
     const spacer = (height: number) => {
       const tr = h("tr", { class: "spacer", attrs: { "aria-hidden": "true" } });
@@ -275,9 +300,19 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
       const tr = h("tr", { attrs: { "data-row": String(row) } });
       tr.append(h("th", { text: String(row), class: "row-head", attrs: { scope: "row" } }));
       for (let col = 1; col <= extent.columns; col++) {
-        const td = h("td", { attrs: { "data-row": String(row), "data-col": String(col), role: "gridcell" } });
-        fillCell(td, { row, col });
-        markCell(td, { row, col }, range);
+        const span = layout.get(cellName({ row, col }));
+        if (span === null) continue;
+        const pos = span?.anchor ?? { row, col };
+        const td = h("td", { attrs: { "data-row": String(pos.row), "data-col": String(pos.col), role: "gridcell" } });
+        if (span) {
+          td.classList.add("merged");
+          td.rowSpan = span.rowSpan;
+          td.colSpan = span.colSpan;
+          // The value of a tall merge may belong to rows that are not rendered.
+          if (pos.row < first) ensureBlocks(pos.row, pos.row);
+        }
+        fillCell(td, pos);
+        markCell(td, pos, range, cursor);
         tr.append(td);
       }
       rows.push(tr);
@@ -289,11 +324,10 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     ensureBlocks(first, last);
   }
 
-  function markCell(td: HTMLElement, pos: CellPos, range = rangeOf(selection)): void {
+  function markCell(td: HTMLElement, pos: CellPos, range: CellRange, cursor: CellPos): void {
     const on = inRange(range, pos);
-    const active = pos.row === selection.focus.row && pos.col === selection.focus.col;
     td.classList.toggle("selected", on);
-    td.classList.toggle("active", active);
+    td.classList.toggle("active", pos.row === cursor.row && pos.col === cursor.col);
     td.setAttribute("aria-selected", String(on));
   }
 
@@ -302,9 +336,10 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   }
 
   function refreshMarks(): void {
-    const range = rangeOf(selection);
+    const range = selected();
+    const cursor = active();
     for (const td of body.querySelectorAll<HTMLTableCellElement>("td[data-col]")) {
-      markCell(td, { row: Number(td.dataset.row), col: Number(td.dataset.col) }, range);
+      markCell(td, { row: Number(td.dataset.row), col: Number(td.dataset.col) }, range, cursor);
     }
     for (const th of headRow.querySelectorAll<HTMLElement>("th[data-col]")) {
       const col = Number(th.dataset.col);
@@ -351,19 +386,23 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   }
 
   function updateFormulaBar(): void {
-    const range = rangeOf(selection);
-    nameBox.value = rangeName(range);
-    formulaInput.value = editing ? editor.value : editText(cellAt(selection.focus));
+    const range = selected();
+    const cursor = active();
+    const merge = merges.find((m) => m.top === cursor.row && m.left === cursor.col);
+    // One merged cell is named by its top-left cell, like any other single cell.
+    nameBox.value = merge && rangeName(merge) === rangeName(range) ? cellName(cursor) : rangeName(range);
+    formulaInput.value = editing ? editor.value : editText(cellAt(active()));
     updateFormatState();
   }
 
   /** Show the active cell's formatting in the toolbar. */
   function updateFormatState(): void {
-    const cell = cellAt(selection.focus);
+    const cell = cellAt(active());
     boldButton.setAttribute("aria-pressed", String(cell?.bold === true));
     italicButton.setAttribute("aria-pressed", String(cell?.italic === true));
     const align = alignmentOf(cell);
     for (const [name, el] of Object.entries(alignButtons)) el.setAttribute("aria-pressed", String(name === align));
+    updateMergeButton();
     const code = cell?.number_format ?? "General";
     if (NUMBER_FORMATS.some((f) => f.code === code)) {
       customFormat.remove();
@@ -374,6 +413,16 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
       formatSelect.append(customFormat);
       formatSelect.value = code;
     }
+  }
+
+  /** The merge button splits when the selection touches merged cells, else merges. */
+  function updateMergeButton(): void {
+    const operation = mergeOperation(sheetIndex, selection, merges);
+    const splits = operation?.op === "unmerge_cells";
+    mergeButton.disabled = busy || !operation;
+    mergeButton.setAttribute("aria-pressed", String(splits));
+    mergeButton.title = splits ? "取消合併儲存格" : "合併儲存格";
+    mergeButton.setAttribute("aria-label", mergeButton.title);
   }
 
   function updateControls(): void {
@@ -389,17 +438,18 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     for (const el of formatBar.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>("button, input, select")) {
       el.disabled = busy;
     }
+    updateMergeButton();
     addSheetButton.disabled = busy;
     sheetMenuButton.disabled = busy;
     formulaInput.readOnly = !editable || busy;
     versionText.textContent = editable && history ? `版本 ${history.version}` : "";
-    const range = rangeOf(selection);
+    const range = selected();
     const current = sheet();
     statusText.textContent = current
       ? `${current.name}｜已使用 ${current.dimensions ?? "（空白）"}${range.top !== range.bottom || range.left !== range.right ? `｜選取 ${rangeName(range)}` : ""}`
       : "";
     root.dataset.sheet = String(sheetIndex);
-    root.dataset.active = cellName(selection.focus);
+    root.dataset.active = cellName(active());
     root.dataset.selection = rangeName(range);
     root.dataset.version = String(history?.version ?? 0);
     root.dataset.editable = String(editable);
@@ -489,7 +539,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
         }
       }
     }
-    if (scroll) scrollToCell(selection.focus);
+    if (scroll) scrollToCell(active());
     renderRows(layoutChanged);
     refreshMarks();
     updateFormulaBar();
@@ -537,7 +587,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
       if (disposed) return;
       buildTabs();
       rebuild();
-      scrollToCell(selection.focus);
+      scrollToCell(active());
     } catch (error) {
       if (disposed) return;
       ctx.notify(`操作失敗：${describeError(error)}`, "error");
@@ -655,27 +705,47 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     menu = null;
   }
 
+  function menuItem(text: string, testid: string, action: () => void, disabled = false): HTMLButtonElement {
+    const el = h("button", {
+      text,
+      attrs: { type: "button", role: "menuitem", "data-testid": testid },
+      on: {
+        click: () => {
+          closeMenu();
+          scroller.focus({ preventScroll: true });
+          action();
+        },
+      },
+    });
+    el.disabled = disabled;
+    return el;
+  }
+
+  /** Show a menu; `returnTo` gets the focus when it is closed with the keyboard. */
+  function showMenu(label: string, testid: string, items: HTMLButtonElement[], returnTo: HTMLElement): HTMLElement {
+    closeMenu();
+    const opened = h("div", { class: "sheet-menu", attrs: { role: "menu", "aria-label": label, "data-testid": testid } }, ...items);
+    opened.addEventListener("keydown", (event) => {
+      const key = event as KeyboardEvent;
+      const enabled = items.filter((el) => !el.disabled);
+      const at = enabled.indexOf(document.activeElement as HTMLButtonElement);
+      if (key.key === "ArrowDown") enabled[(at + 1) % enabled.length]?.focus();
+      else if (key.key === "ArrowUp") enabled[(at - 1 + enabled.length) % enabled.length]?.focus();
+      else if (key.key === "Escape" || key.key === "Tab") {
+        closeMenu();
+        returnTo.focus({ preventScroll: true });
+      } else return;
+      event.preventDefault();
+    });
+    menu = opened;
+    root.append(opened);
+    return opened;
+  }
+
   /** Open the menu of the current sheet with its lower left corner at the given point. */
   function openSheetMenu(x: number, y: number): void {
-    closeMenu();
-    const item = (text: string, testid: string, action: () => void, disabled = false) => {
-      const el = h("button", {
-        text,
-        attrs: { type: "button", role: "menuitem", "data-testid": testid },
-        on: {
-          click: () => {
-            closeMenu();
-            scroller.focus({ preventScroll: true });
-            action();
-          },
-        },
-      });
-      el.disabled = disabled;
-      return el;
-    };
-    menu = h(
-      "div",
-      { class: "sheet-menu", attrs: { role: "menu", "aria-label": "工作表選單", "data-testid": "sheet-menu" } },
+    const item = menuItem;
+    const items = [
       item("新增工作表", "sheet-menu-add", addSheet),
       item("重新命名…", "sheet-menu-rename", () => startRename(sheetIndex)),
       item("複製", "sheet-menu-copy", copySheet),
@@ -683,24 +753,67 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
       item("向右移", "sheet-menu-right", () => moveSheet(1), movedSheetIndex(sheets, sheetIndex, 1) === null),
       // A workbook needs at least one visible sheet.
       item("刪除", "sheet-menu-delete", deleteSheet, sheets.filter((s) => s.state === "visible").length < 2),
-    );
-    menu.style.left = `${x}px`;
-    menu.style.bottom = `${Math.max(0, window.innerHeight - y)}px`;
-    menu.addEventListener("keydown", (event) => {
-      const key = event as KeyboardEvent;
-      const items = [...menu!.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
-      const at = items.indexOf(document.activeElement as HTMLButtonElement);
-      if (key.key === "ArrowDown") items[(at + 1) % items.length]?.focus();
-      else if (key.key === "ArrowUp") items[(at - 1 + items.length) % items.length]?.focus();
-      else if (key.key === "Escape" || key.key === "Tab") {
-        closeMenu();
-        sheetMenuButton.focus();
-      } else return;
-      event.preventDefault();
-    });
-    root.append(menu);
-    menu.querySelector("button")?.focus();
+    ];
+    const opened = showMenu("工作表選單", "sheet-menu", items, sheetMenuButton);
+    opened.style.left = `${x}px`;
+    opened.style.bottom = `${Math.max(0, window.innerHeight - y)}px`;
+    items[0]!.focus();
   }
+
+  // --- rows, columns and merged cells ---
+  /** Insert or delete as many rows/columns as the selection covers. */
+  function changeStructure(action: "insert" | "delete", axis: "rows" | "cols"): void {
+    if (!editable || busy) return;
+    const operations = structureOperations(sheetIndex, action, axis, selected());
+    if (operations) void run(() => ctx.api.edit(doc.id, operations));
+  }
+
+  /** Merge the selection, or split the merged cells it touches. */
+  function toggleMerge(): void {
+    const operation = mergeOperation(sheetIndex, selection, merges);
+    if (!editable || busy || !operation) return;
+    const range = selected();
+    const loses = operation.op === "merge_cells" && mergeLosesValues(range, cells);
+    const { span } = selection;
+    void run(async () => {
+      await ctx.api.edit(doc.id, [operation]);
+      // Keep the whole area selected once the merged cells are apart again.
+      if (!span) selection = { anchor: { row: range.bottom, col: range.right }, focus: { row: range.top, col: range.left } };
+      if (loses) ctx.notify("合併後只保留左上角儲存格的值，其他值已移除（可復原）。");
+    });
+  }
+
+  /** Open the row/column menu of the selection with its upper left corner at the given point. */
+  function openCellMenu(x: number, y: number): void {
+    const range = selected();
+    const { span } = selection;
+    const [rows, columns] = [range.bottom - range.top + 1, range.right - range.left + 1];
+    const tooMany = structureOperations(sheetIndex, "delete", "rows", range) === null;
+    const items: HTMLButtonElement[] = [];
+    if (span !== "cols") {
+      items.push(
+        menuItem(`在上方插入 ${rows} 列`, "cell-menu-insert-rows", () => changeStructure("insert", "rows"), tooMany),
+        menuItem(`刪除 ${rows} 列`, "cell-menu-delete-rows", () => changeStructure("delete", "rows"), tooMany),
+      );
+    }
+    if (span !== "rows") {
+      items.push(
+        menuItem(`在左側插入 ${columns} 欄`, "cell-menu-insert-cols", () => changeStructure("insert", "cols")),
+        menuItem(`刪除 ${columns} 欄`, "cell-menu-delete-cols", () => changeStructure("delete", "cols")),
+      );
+    }
+    const operation = mergeOperation(sheetIndex, selection, merges);
+    if (operation) {
+      items.push(menuItem(operation.op === "merge_cells" ? "合併儲存格" : "取消合併儲存格", "cell-menu-merge", toggleMerge));
+    }
+    const opened = showMenu("列與欄選單", "cell-menu", items, scroller);
+    // Keep the menu inside the window.
+    opened.style.left = `${Math.max(0, Math.min(x, window.innerWidth - opened.offsetWidth))}px`;
+    opened.style.top = `${Math.max(0, Math.min(y, window.innerHeight - opened.offsetHeight))}px`;
+    items.find((el) => !el.disabled)?.focus();
+  }
+
+  mergeButton.addEventListener("click", toggleMerge);
 
   const closeMenuOutside = (event: Event) => {
     if (menu && !menu.contains(event.target as Node)) closeMenu();
@@ -719,18 +832,18 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     if (!editable || busy) return;
     const operations: EditOperation[] = [];
     if (editing || barEditing) {
-      const pos = editing ? editing.pos : { ...selection.focus };
+      const pos = editing ? editing.pos : active();
       const pending = writeOperation(sheetIndex, pos, editing ? editor.value : formulaInput.value, cellAt(pos));
       if (pending) operations.push(pending);
       cancelEdit();
       barEditing = false;
     }
-    operations.push(formatOperation(sheetIndex, rangeOf(selection), change));
+    operations.push(formatOperation(sheetIndex, selected(), change));
     void run(() => ctx.api.edit(doc.id, operations));
     scroller.focus({ preventScroll: true });
   }
 
-  const toggleStyle = (kind: "bold" | "italic") => format({ kind, on: cellAt(selection.focus)?.[kind] !== true });
+  const toggleStyle = (kind: "bold" | "italic") => format({ kind, on: cellAt(active())?.[kind] !== true });
 
   formatBar.addEventListener("mousedown", (event) => {
     // Keep the focus (and an open cell editor) when a button is pressed.
@@ -743,7 +856,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   noFillButton.addEventListener("click", () => format({ kind: "fill", color: null }));
   for (const [name, el] of Object.entries(alignButtons) as [Alignment, HTMLButtonElement][]) {
     el.addEventListener("click", () =>
-      format({ kind: "align", align: alignmentOf(cellAt(selection.focus)) === name ? null : name }),
+      format({ kind: "align", align: alignmentOf(cellAt(active())) === name ? null : name }),
     );
   }
   formatSelect.addEventListener("change", () => format({ kind: "number", code: formatSelect.value }));
@@ -751,7 +864,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   // --- editing ---
   function startEdit(mode: EditMode, initial?: string): void {
     if (!editable || busy) return;
-    const pos = { ...selection.focus };
+    const pos = active();
     editing = { pos, mode };
     editor.value = initial ?? editText(cellAt(pos));
     scrollToCell(pos);
@@ -782,7 +895,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   /** Write `text` into `pos`, then move the selection by `(dRow, dCol)`. */
   function commit(pos: CellPos, text: string, dRow: number, dCol: number): void {
     const operation = writeOperation(sheetIndex, pos, text, cellAt(pos));
-    const next = moveSelection(selectCell(pos), dRow, dCol, false, MAX_ROW, MAX_GRID_COLUMNS);
+    const next = moveOverMerges(selectCell(pos), dRow, dCol, false, MAX_ROW, MAX_GRID_COLUMNS, merges);
     if (operation) {
       // Show the typed text until the grid is re-read.
       cells.set(cellName(pos), {
@@ -810,7 +923,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
 
   function clearSelection(): void {
     if (!editable || busy) return;
-    edit(clearOperation(sheetIndex, rangeOf(selection), cells, sheet()));
+    edit(clearOperation(sheetIndex, selected(), cells, sheet()));
   }
 
   editor.addEventListener("input", () => {
@@ -857,7 +970,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     if (key.isComposing || !editable) return;
     let handled = true;
     if (key.key === "Enter" || key.key === "Tab") {
-      const pos = editing ? editing.pos : { ...selection.focus };
+      const pos = editing ? editing.pos : active();
       const text = formulaInput.value;
       if (editing) {
         editing = null;
@@ -977,6 +1090,28 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     }
   });
 
+  scroller.addEventListener("contextmenu", (event) => {
+    const target = event.target as HTMLElement;
+    if (!editable || target.closest(".cell-editor")) return;
+    const header = headerFromEvent(event);
+    const pos = posFromEvent(event);
+    // The keyboard's menu key targets the grid itself: use the active cell.
+    if (!header && !pos && target !== scroller) return;
+    event.preventDefault();
+    if (editing) finishEdit(0, 0);
+    if (busy) return;
+    const range = selected();
+    if (header) {
+      const { span, index } = header;
+      const inside = span === "cols" ? index >= range.left && index <= range.right : index >= range.top && index <= range.bottom;
+      if (selection.span !== span || !inside) setSelection(selectSpan(span, index), false);
+    } else if (pos && !inRange(range, pos)) setSelection(selectCell(pos), false);
+    scroller.focus({ preventScroll: true });
+    const { clientX, clientY } = event as MouseEvent;
+    const box = (header || pos ? null : cellElement(active()))?.getBoundingClientRect();
+    openCellMenu(box ? box.left : clientX, box ? box.bottom : clientY);
+  });
+
   /** Follow a column border being dragged. */
   const dragResize = (event: MouseEvent) => {
     if (!resizing) return;
@@ -1027,7 +1162,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     const mod = key.ctrlKey || key.metaKey;
     const page = Math.max(1, Math.floor(viewportHeight() / ROW_HEIGHT) - 1);
     const move = (dRow: number, dCol: number, extend = key.shiftKey) =>
-      setSelection(moveSelection(selection, dRow, dCol, extend, MAX_ROW, MAX_GRID_COLUMNS));
+      setSelection(moveOverMerges(selection, dRow, dCol, extend, MAX_ROW, MAX_GRID_COLUMNS, merges));
     let handled = true;
     if (mod && !key.shiftKey && key.key.toLowerCase() === "z") undo();
     else if (mod && (key.key.toLowerCase() === "y" || (key.shiftKey && key.key.toLowerCase() === "z"))) redo();

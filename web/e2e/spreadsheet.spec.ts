@@ -186,3 +186,87 @@ test("manages sheets, formats cells and resizes a column", async ({ page }) => {
   await done(10);
   expect((await head.boundingBox())!.width).toBeCloseTo(before.width, 0);
 });
+
+test("inserts and deletes rows and columns, and merges cells", async ({ page }) => {
+  const id = await upload(page, "品名,數量,備註\n蘋果,3,甲\n香蕉,4,乙\n", "xlsx");
+  await page.goto(`/#/docs/${id}`);
+  const view = page.getByTestId("spreadsheet");
+  const done = async (version: number) => {
+    await expect(view).toHaveAttribute("data-version", String(version));
+    await expect(view).toHaveAttribute("aria-busy", "false");
+  };
+  const rowHead = (row: number) => page.locator("th.row-head", { hasText: new RegExp(`^${row}$`) });
+  const colHead = (col: number) => page.locator(`thead th[data-col="${col}"]`);
+  await expect(cell(page, 3, 2)).toHaveText("4");
+  await cell(page, 4, 2).click();
+  await page.keyboard.type("=SUM(B2:B3)");
+  await page.keyboard.press("Enter");
+  await done(1);
+
+  // Two rows above row 3: the formula follows.
+  await rowHead(3).click();
+  await rowHead(4).click({ modifiers: ["Shift"] });
+  await rowHead(4).click({ button: "right" });
+  await page.getByTestId("cell-menu-insert-rows").click();
+  await done(2);
+  await expect(cell(page, 5, 1)).toHaveText("香蕉");
+  expect(await serverCell(page, id, "B6")).toMatchObject({ formula: "=SUM(B2:B5)", value: 7 });
+  await colHead(1).click({ button: "right" });
+  await page.getByTestId("cell-menu-insert-cols").click();
+  await done(3);
+  expect(await serverCell(page, id, "C6")).toMatchObject({ formula: "=SUM(C2:C5)", value: 7 });
+  await colHead(1).click({ button: "right" });
+  await page.getByTestId("cell-menu-delete-cols").click();
+  await done(4);
+  await rowHead(2).click({ button: "right" });
+  await page.getByTestId("cell-menu-delete-rows").click();
+  await done(5);
+  await expect(cell(page, 5, 2)).toHaveText("4");
+
+  // Merge A1:B2; the merged cell is as large as the four cells were.
+  const [a1, b2] = [(await cell(page, 1, 1).boundingBox())!, (await cell(page, 2, 2).boundingBox())!];
+  await cell(page, 1, 1).click();
+  await cell(page, 2, 2).click({ modifiers: ["Shift"] });
+  await page.getByTestId("sheet-merge").click();
+  await done(6);
+  await expect(page.getByText("只保留左上角儲存格的值")).toBeVisible();
+  await expect(cell(page, 1, 1)).toHaveText("品名");
+  await expect(cell(page, 1, 2)).toHaveCount(0);
+  const merged = (await cell(page, 1, 1).boundingBox())!;
+  expect(merged.width).toBeCloseTo(b2.x + b2.width - a1.x, 0);
+  expect(merged.height).toBeCloseTo(b2.y + b2.height - a1.y, 0);
+  await page.keyboard.press("ArrowRight");
+  await expect(view).toHaveAttribute("data-active", "C1");
+
+  // Clearing and rewriting the merged cell works on the real server.
+  await cell(page, 1, 1).click();
+  await expect(view).toHaveAttribute("data-selection", "A1:B2");
+  await page.keyboard.press("Delete");
+  await done(7);
+  await expect(cell(page, 1, 1)).toHaveText("");
+  await page.keyboard.type("Title");
+  await page.keyboard.press("Enter");
+  await done(8);
+  await expect(view).toHaveAttribute("data-active", "A3");
+  expect(await serverCell(page, id, "A1")).toMatchObject({ value: "Title" });
+  await cell(page, 1, 1).click({ button: "right" });
+  await page.getByTestId("cell-menu-merge").click();
+  await done(9);
+  await expect(cell(page, 1, 2)).toHaveCount(1);
+});
+
+test("shows why the server refuses to insert a column", async ({ page }) => {
+  const id = await upload(page, "品名,數量\n蘋果,3\n香蕉,4\n", "xlsx");
+  // A value in the last column would be pushed out of the sheet.
+  const last = await page.request.post(`/api/docs/${id}/edit`, {
+    data: { operations: [{ op: "set_cell", params: { cell: "XFD2", value: "end" } }] },
+  });
+  expect(last.ok()).toBe(true);
+  await page.goto(`/#/docs/${id}`);
+  await expect(cell(page, 3, 2)).toHaveText("4");
+  await page.locator('thead th[data-col="1"]').click({ button: "right" });
+  await page.getByTestId("cell-menu-insert-cols").click();
+  await expect(page.getByText(/操作失敗：.*insert_cols/)).toBeVisible();
+  await expect(cell(page, 1, 1)).toHaveText("品名");
+  await expect(page.getByTestId("spreadsheet")).toHaveAttribute("data-version", "1");
+});

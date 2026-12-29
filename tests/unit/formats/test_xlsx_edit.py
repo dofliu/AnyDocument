@@ -189,6 +189,24 @@ def test_merge_and_unmerge_cells_roundtrip() -> None:
     assert _roundtrip(again).merged_cells(0) == []
 
 
+def test_values_in_merged_cells() -> None:
+    doc = _new()
+    doc.set_range(0, "A1", [["標題", 2, 3], [4, 5, 6]])
+    doc.merge_cells(0, "A1:B2")
+    for write in (
+        lambda: doc.set_cell(0, "B2", 1),
+        lambda: doc.set_range(0, "B1", [["x"]]),
+    ):
+        with pytest.raises(ValueError, match="covered by merged range A1:B2"):
+            write()
+    doc.set_cell(0, "A1", "新")
+    assert _roundtrip(doc).rows()[0][0] == "新"
+    assert doc.clear_range(0, "A1:C1") == 2  # covered cells hold no value
+    again = _roundtrip(doc)
+    assert again.rows() == [[None, None, None], [None, None, 6]]
+    assert again.merged_cells(0) == ["A1:B2"]
+
+
 def test_merge_cells_errors() -> None:
     doc = _new()
     doc.merge_cells(0, "B2:C3")

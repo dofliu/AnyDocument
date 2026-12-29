@@ -210,6 +210,109 @@ export function blockRange(block: number, columns: number): string {
   return `A${top}:${columnLetter(columns)}${top + BLOCK_ROWS - 1}`;
 }
 
+/** The merged ranges of a sheet; unreadable references are skipped. */
+export function mergedRanges(sheet: Pick<SheetInfo, "merged"> | undefined): CellRange[] {
+  return (sheet?.merged ?? []).map(parseRange).filter((range): range is CellRange => range !== null && rangeSize(range) > 1);
+}
+
+/** Whether two ranges share a cell. */
+export function intersects(a: CellRange, b: CellRange): boolean {
+  return a.top <= b.bottom && b.top <= a.bottom && a.left <= b.right && b.left <= a.right;
+}
+
+/** The merged range covering `pos`, if any. */
+export function mergeAt(merges: readonly CellRange[], pos: CellPos): CellRange | undefined {
+  return merges.find((merge) => inRange(merge, pos));
+}
+
+/** The cell that holds the value shown at `pos`: the top-left cell of a merge, else `pos`. */
+export function anchorCell(merges: readonly CellRange[], pos: CellPos): CellPos {
+  const merge = mergeAt(merges, pos);
+  return merge ? { row: merge.top, col: merge.left } : { ...pos };
+}
+
+/** Grow `range` until it cuts no merged range (as Excel does while selecting). */
+export function expandToMerges(range: CellRange, merges: readonly CellRange[]): CellRange {
+  const out = { ...range };
+  for (let grown = true; grown; ) {
+    grown = false;
+    for (const merge of merges) {
+      if (!intersects(out, merge)) continue;
+      if (merge.top >= out.top && merge.left >= out.left && merge.bottom <= out.bottom && merge.right <= out.right) continue;
+      out.top = Math.min(out.top, merge.top);
+      out.left = Math.min(out.left, merge.left);
+      out.bottom = Math.max(out.bottom, merge.bottom);
+      out.right = Math.max(out.right, merge.right);
+      grown = true;
+    }
+  }
+  return out;
+}
+
+/** The range a selection covers; only whole rows/columns may cut through merged cells. */
+export function selectedRange(selection: SheetSelection, merges: readonly CellRange[]): CellRange {
+  const range = rangeOf(selection);
+  return selection.span ? range : expandToMerges(range, merges);
+}
+
+/** {@link moveSelection} that treats every merged range as one cell. */
+export function moveOverMerges(
+  selection: SheetSelection,
+  dRow: number,
+  dCol: number,
+  extend: boolean,
+  rows: number,
+  columns: number,
+  merges: readonly CellRange[],
+): SheetSelection {
+  if (extend && selection.span) return moveSelection(selection, dRow, dCol, extend, rows, columns);
+  const { row, col } = selection.focus;
+  const merge = mergeAt(merges, selection.focus);
+  if (merge) {
+    // Leave the merge from its edge in the direction of the move.
+    if (dRow > 0) dRow += merge.bottom - row;
+    else if (dRow < 0) dRow -= row - merge.top;
+    if (dCol > 0) dCol += merge.right - col;
+    else if (dCol < 0) dCol -= col - merge.left;
+  }
+  const next = moveSelection(selection, dRow, dCol, extend, rows, columns);
+  const focus = anchorCell(merges, next.focus);
+  return extend ? { anchor: next.anchor, focus } : selectCell(focus);
+}
+
+/** A merged range as drawn in the rendered part of the grid. */
+export interface MergeSpan {
+  /** The cell holding the value (possibly above the rendered rows). */
+  anchor: CellPos;
+  rowSpan: number;
+  colSpan: number;
+}
+
+/**
+ * How merges appear in rendered rows `first`..`last` and `columns` columns, keyed by
+ * {@link cellName}: a {@link MergeSpan} for the cell that draws the merge (its first
+ * rendered row) and null for the cells it covers.
+ */
+export function mergeLayout(merges: readonly CellRange[], first: number, last: number, columns: number): Map<string, MergeSpan | null> {
+  const out = new Map<string, MergeSpan | null>();
+  const area = { top: first, left: 1, bottom: last, right: columns };
+  for (const merge of merges) {
+    if (!intersects(merge, area)) continue;
+    const top = Math.max(merge.top, first);
+    const bottom = Math.min(merge.bottom, last);
+    const right = Math.min(merge.right, columns);
+    for (let row = top; row <= bottom; row++) {
+      for (let col = merge.left; col <= right; col++) out.set(cellName({ row, col }), null);
+    }
+    out.set(cellName({ row: top, col: merge.left }), {
+      anchor: { row: merge.top, col: merge.left },
+      rowSpan: bottom - top + 1,
+      colSpan: right - merge.left + 1,
+    });
+  }
+  return out;
+}
+
 /** First and last (inclusive) row to render for a scroll position. */
 export function visibleRows(scrollTop: number, viewportHeight: number, rows: number, overscan = 10): { first: number; last: number } {
   const first = clamp(Math.floor(scrollTop / ROW_HEIGHT) + 1 - overscan, 1, Math.max(rows, 1));
@@ -477,4 +580,51 @@ export function columnWidthOperations(sheet: number, col: number, px: number, se
     op: "set_column_width",
     params: { sheet, column: columnLetter(first + i), width },
   }));
+}
+
+/** Most rows / columns one insert or delete operation accepts. */
+const MAX_SHIFT = { rows: 10_000, cols: 1_000 } as const;
+
+/**
+ * Operations that insert blank rows/columns before `range`, or delete the rows/columns
+ * it covers: as many as the range has. Null when that needs more than one request.
+ */
+export function structureOperations(
+  sheet: number,
+  action: "insert" | "delete",
+  axis: "rows" | "cols",
+  range: CellRange,
+): EditOperation[] | null {
+  const [first, last] = axis === "rows" ? [range.top, range.bottom] : [range.left, range.right];
+  const at = axis === "rows" ? first : columnLetter(first);
+  const out: EditOperation[] = [];
+  for (let left = last - first + 1; left > 0; left -= MAX_SHIFT[axis]) {
+    if (out.length === MAX_OPERATIONS) return null;
+    out.push({ op: `${action}_${axis}`, params: { sheet, at, amount: Math.min(left, MAX_SHIFT[axis]) } });
+  }
+  return out;
+}
+
+/**
+ * The operation of the merge button: split the merged cells the selection touches, or
+ * merge the selection when it touches none. Null for one cell or whole rows/columns.
+ */
+export function mergeOperation(sheet: number, selection: SheetSelection, merges: readonly CellRange[]): EditOperation | null {
+  const range = selectedRange(selection, merges);
+  if (merges.some((merge) => intersects(merge, range))) {
+    // Always both corners: the operation takes no `B:D` or `2:4`.
+    const corners = [cellName({ row: range.top, col: range.left }), cellName({ row: range.bottom, col: range.right })];
+    return { op: "unmerge_cells", params: { sheet, range: corners.join(":") } };
+  }
+  if (selection.span || rangeSize(range) < 2) return null;
+  return { op: "merge_cells", params: { sheet, range: rangeName(range) } };
+}
+
+/** Whether merging `range` drops values: loaded non-empty cells besides the top-left one. */
+export function mergeLosesValues(range: CellRange, cells: ReadonlyMap<string, CellData>): boolean {
+  for (const cell of cells.values()) {
+    if (cell.type === "blank" || (cell.row === range.top && cell.column === range.left)) continue;
+    if (inRange(range, { row: cell.row, col: cell.column })) return true;
+  }
+  return false;
 }

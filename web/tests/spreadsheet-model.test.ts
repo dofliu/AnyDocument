@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { CellData, SheetInfo } from "../src/api";
 import {
+  anchorCell,
+  expandToMerges,
+  mergedRanges,
+  mergeLayout,
+  mergeLosesValues,
+  mergeOperation,
+  moveOverMerges,
+  selectedRange,
+  structureOperations,
   alignmentOf,
   alignsRight,
   blockOf,
@@ -329,5 +338,82 @@ describe("formatting", () => {
     expect(columns(selectSpan("cols", 2, 4), 5)).toEqual(["E"]);
     expect(columns(selectSpan("cols", 1, 101), 5)).toEqual(["E"]); // more than one request may carry
     expect(columns(selectSpan("rows", 2, 4), 3)).toEqual(["C"]);
+  });
+});
+
+describe("merged cells", () => {
+  const merges = mergedRanges({ merged: ["B2:C3", "C4:D4", "bad", "E9"] });
+
+  it("reads the merged ranges of a sheet", () => {
+    expect(merges).toEqual([
+      { top: 2, left: 2, bottom: 3, right: 3 },
+      { top: 4, left: 3, bottom: 4, right: 4 },
+    ]);
+    expect(mergedRanges({})).toEqual([]);
+    expect(mergedRanges(undefined)).toEqual([]);
+    expect(anchorCell(merges, { row: 3, col: 3 })).toEqual({ row: 2, col: 2 });
+    expect(anchorCell(merges, { row: 1, col: 1 })).toEqual({ row: 1, col: 1 });
+  });
+
+  it("grows ranges until no merge is cut", () => {
+    expect(rangeName(expandToMerges(parseRange("A3:B3")!, merges))).toBe("A2:C3");
+    // Covering the first merge's column C reaches the second one in row 4.
+    expect(rangeName(expandToMerges(parseRange("B3:B4")!, merges))).toBe("B2:D4");
+    expect(rangeName(expandToMerges(parseRange("A1")!, merges))).toBe("A1");
+    // Whole columns may cut through merges.
+    expect(rangeName(selectedRange(parseSelection("B:B")!, merges))).toBe("B:B");
+  });
+
+  it("moves over merges as one cell", () => {
+    const step = (from: string, dRow: number, dCol: number, extend = false) =>
+      moveOverMerges(parseSelection(from)!, dRow, dCol, extend, 100, 26, merges);
+    expect(cellName(step("B2", 1, 0).focus)).toBe("B4");
+    expect(cellName(step("B2", 0, 1).focus)).toBe("D2");
+    expect(cellName(step("B2", -1, 0).focus)).toBe("B1");
+    expect(cellName(step("B2", 0, -1).focus)).toBe("A2");
+    expect(cellName(step("D3", 0, -1).focus)).toBe("B2");
+    expect(rangeName(selectedRange(step("A2", 0, 1, true), merges))).toBe("A2:C3");
+    expect(step("B:B", 0, 1, true).span).toBe("cols");
+  });
+
+  it("lays merges out within the rendered rows and columns", () => {
+    const layout = mergeLayout(merges, 3, 10, 3);
+    expect(layout.get("B3")).toEqual({ anchor: { row: 2, col: 2 }, rowSpan: 1, colSpan: 2 });
+    expect(layout.get("C3")).toBeNull();
+    expect(layout.get("C4")).toEqual({ anchor: { row: 4, col: 3 }, rowSpan: 1, colSpan: 1 });
+    expect(layout.has("B2")).toBe(false);
+    expect(mergeLayout(merges, 5, 10, 26).size).toBe(0);
+  });
+
+  it("builds merge and unmerge operations", () => {
+    const op = (text: string) => mergeOperation(1, parseSelection(text)!, merges);
+    expect(op("A5:B6")).toEqual({ op: "merge_cells", params: { sheet: 1, range: "A5:B6" } });
+    expect(op("C3")).toEqual({ op: "unmerge_cells", params: { sheet: 1, range: "B2:C3" } });
+    expect(op("C:C")).toEqual({ op: "unmerge_cells", params: { sheet: 1, range: "C1:C1048576" } });
+    expect(op("A1")).toBeNull();
+    expect(op("F:G")).toBeNull();
+  });
+
+  it("notices values a merge would drop", () => {
+    const at = (name: string, type = "string") => {
+      const pos = parseCellName(name)!;
+      return [name, { coordinate: name, row: pos.row, column: pos.col, value: "x", type, formula: null }] as [string, CellData];
+    };
+    const range = parseRange("A1:B2")!;
+    expect(mergeLosesValues(range, new Map([at("A1"), at("C1"), at("B2", "blank")]))).toBe(false);
+    expect(mergeLosesValues(range, new Map([at("B2")]))).toBe(true);
+  });
+});
+
+describe("structureOperations", () => {
+  it("inserts and deletes as many rows or columns as the range has", () => {
+    expect(structureOperations(0, "insert", "rows", parseRange("B3:C5")!)).toEqual([{ op: "insert_rows", params: { sheet: 0, at: 3, amount: 3 } }]);
+    expect(structureOperations(2, "delete", "cols", parseRange("B3:C5")!)).toEqual([{ op: "delete_cols", params: { sheet: 2, at: "B", amount: 2 } }]);
+  });
+
+  it("splits large counts and refuses what one request cannot do", () => {
+    const amounts = structureOperations(0, "delete", "rows", rangeOf(parseSelection("5:25004")!))!.map((o) => [o.params?.at, o.params?.amount]);
+    expect(amounts).toEqual([[5, 10000], [5, 10000], [5, 5000]]);
+    expect(structureOperations(0, "delete", "rows", rangeOf(parseSelection("A:A")!))).toBeNull();
   });
 });

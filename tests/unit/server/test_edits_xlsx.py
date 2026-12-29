@@ -549,6 +549,25 @@ def test_pivot_table(tmp_path: Path) -> None:
     )
 
 
+def test_merged_cells_can_be_cleared_but_not_written_into(tmp_path: Path) -> None:
+    path = _xlsx(tmp_path)
+    _apply(path, _op("merge_cells", range="A1:B2"))
+    _invalid(path, _op("set_cell", cell="B2", value=1), match="covered by merged range A1:B2")
+    _apply(path, _op("clear_range", range="A1:B2"))
+    doc = _open(path)
+    try:
+        assert doc.merged_cells(0) == ["A1:B2"]
+        assert not [c for c in doc.cells(0) if c.coordinate == "A1"]
+    finally:
+        doc.close()
+    _apply(path, _op("unmerge_cells", range="A1:A1048576"))
+    doc = _open(path)
+    try:
+        assert doc.merged_cells(0) == []
+    finally:
+        doc.close()
+
+
 # -- atomicity and undo ---------------------------------------------------------------
 
 
