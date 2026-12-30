@@ -385,6 +385,42 @@ def edit_keeps_results(t: Any, operations: list[dict[str, Any]], expected: list[
     return f"results {found}"
 
 
+def layout_edits(t: Any) -> str:
+    """Freeze twice, hide a tall row and every column from D on, and show them again."""
+    doc_id = t.upload("layout.xlsx", linked_workbook())["id"]
+
+    def layout(*operations: tuple[str, dict[str, Any]]) -> tuple[Any, ...]:
+        body = {"operations": [{"op": op, "params": params} for op, params in operations]}
+        t.client.post(f"/docs/{doc_id}/edit", json=body).raise_for_status()
+        sheet = t.get_json(f"/docs/{doc_id}/sheets")["sheets"][0]
+        return (
+            sheet["freeze_panes"],
+            sheet["row_heights"],
+            sheet["hidden_rows"],
+            len(sheet["hidden_columns"]),
+        )
+
+    try:
+        hidden = layout(
+            ("freeze_panes", {"cell": "B2"}),
+            ("freeze_panes", {"cell": "C3"}),
+            ("set_row_height", {"row": 4, "height": 30}),
+            ("set_hidden", {"rows": [4, 4], "cols": ["D", "XFD"]}),
+        )
+        expect(hidden == ("C3", {"4": 30}, [4], 16_381), f"unexpected layout {hidden}")
+        shown = layout(
+            ("freeze_panes", {"cell": None}),
+            ("set_hidden", {"rows": [1, 1000], "cols": ["A", "XFD"], "hidden": False}),
+        )
+        expect(shown == (None, {"4": 30}, [], 0), f"unexpected layout {shown}")
+        data = t.client.get(f"/docs/{doc_id}/download").content
+    finally:
+        t.client.delete(f"/docs/{doc_id}")
+    xml = zipfile.ZipFile(io.BytesIO(data)).read("xl/worksheets/sheet1.xml").decode()
+    expect("pane=" not in xml, "selections name panes that no longer exist")
+    return "freeze, hide and show"
+
+
 def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
     for fmt in ("xlsx", "csv", "ods"):
         if fmt not in ids:
@@ -411,6 +447,12 @@ def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
             "xlsx /cells?styles=true 含有格式的空白儲存格",
             lambda: styled_blank_cell(t, ids["xlsx"]),
         )
+    t.check(
+        "sheet.xlsx.layout_edits",
+        "試算表查詢",
+        "xlsx 凍結窗格、列高與隱藏列欄",
+        lambda: layout_edits(t),
+    )
     shift = [
         {"op": "insert_rows", "params": {"sheet": "Data", "at": 2, "amount": 2}},
         {"op": "insert_cols", "params": {"sheet": "Data", "at": "A"}},

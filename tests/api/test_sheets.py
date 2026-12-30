@@ -473,3 +473,29 @@ def test_hiding_columns_splits_a_shared_entry(client: TestClient) -> None:
     assert sheet["hidden_columns"] == ["B"]
     saved = client.get(f"/docs/{doc_id}/download").content
     assert _spans(saved) == [(2, 2, 20, True), (3, 16_384, 20, False)]
+
+
+def test_freeze_panes_of_a_file_saved_while_scrolled(client: TestClient) -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws["A1"] = "標題"
+    ws.freeze_panes = "B2"
+    ws.sheet_view.pane.topLeftCell = "F120"  # first cell shown below the frozen part
+    buf = io.BytesIO()
+    wb.save(buf)
+    doc_id = _upload(client, "scrolled.xlsx", buf.getvalue())
+    assert _get(client, f"/docs/{doc_id}/sheets")["sheets"][0]["freeze_panes"] == "B2"
+    # Inserting above the split keeps the frozen part, not the scroll position.
+    _edit(client, doc_id, ("insert_rows", {"at": 1, "amount": 1}))
+    assert _get(client, f"/docs/{doc_id}/sheets")["sheets"][0]["freeze_panes"] == "B3"
+
+
+def test_showing_hidden_columns_keeps_the_others_untouched(client: TestClient) -> None:
+    doc_id = _upload(client, "cols.xlsx", _shared_columns_xlsx())
+    _edit(client, doc_id, ("set_hidden", {"cols": ["C", "XFD"]}))
+    saved = client.get(f"/docs/{doc_id}/download").content
+    assert _spans(saved) == [(2, 2, 20, False), (3, 4, 20, True), (5, 16_384, 9.140625, True)]
+    _edit(client, doc_id, ("set_hidden", {"cols": ["A", "D"], "hidden": False}))
+    saved = client.get(f"/docs/{doc_id}/download").content
+    assert _spans(saved) == [(2, 2, 20, False), (3, 4, 20, False), (5, 16_384, 9.140625, True)]

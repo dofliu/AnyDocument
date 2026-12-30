@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import zipfile
 from datetime import date
 from pathlib import Path
 
@@ -167,6 +169,91 @@ def test_freeze_panes() -> None:
     assert doc.layout(0)["freeze_panes"] is None
     with pytest.raises(ValueError):
         doc.freeze_panes(0, "bogus")
+
+
+def _view_xml(doc: XlsxDocument, tmp_path: Path) -> str:
+    path = tmp_path / "view.xlsx"
+    doc.save(path)
+    with zipfile.ZipFile(path) as z:
+        return z.read("xl/worksheets/sheet1.xml").decode()
+
+
+def test_freezing_again_and_unfreezing_leaves_valid_selections(tmp_path: Path) -> None:
+    doc = _doc()
+    doc.freeze_panes(0, "B2")
+    doc.freeze_panes(0, "C3")
+    xml = _view_xml(doc, tmp_path)
+    # At most one selection per pane, else Excel reports a corrupt file.
+    assert re.findall(r'<selection pane="(\w+)"', xml) == ["topRight", "bottomLeft", "bottomRight"]
+    doc.freeze_panes(0, None)
+    xml = _view_xml(doc, tmp_path)
+    assert "<pane" not in xml and 'pane="' not in xml
+    assert xml.count("<selection") == 1
+
+
+def test_freeze_panes_of_a_scrolled_view() -> None:
+    doc = _doc()
+    view = doc.native.worksheets[0].sheet_view
+    doc.freeze_panes(0, "B2")
+    # What Excel saves after scrolling: the first cells shown right of / below the split.
+    view.pane.topLeftCell = "F50"
+    assert _rt(doc).layout(0)["freeze_panes"] == "B2"
+    view.topLeftCell = "A40"
+    doc.freeze_panes(0, "A3")
+    assert view.topLeftCell is None
+    assert _rt(doc).layout(0)["freeze_panes"] == "A3"
+    view.pane.state = "split"  # a movable split is not a freeze
+    assert _rt(doc).layout(0)["freeze_panes"] is None
+
+
+def test_freeze_panes_counts_visible_rows_and_columns() -> None:
+    doc = _doc()
+    doc.set_hidden(0, rows=(2, 2), cols=("B", "C"))
+    doc.freeze_panes(0, "E4")
+    assert _rt(doc).layout(0)["freeze_panes"] == "E4"
+    # Excel stores the number of visible rows/columns of the frozen part.
+    pane = doc.native.worksheets[0].sheet_view.pane
+    pane.ySplit, pane.xSplit = 2, 2
+    assert _rt(doc).layout(0)["freeze_panes"] == "E4"
+    pane.topLeftCell = "Z90"
+    assert _rt(doc).layout(0)["freeze_panes"] == "E4"
+
+
+def test_hiding_columns_keeps_widths(tmp_path: Path) -> None:
+    doc = _doc()
+    doc.set_column_width(0, "C", 30)
+    doc.set_hidden(0, cols=("B", "D"))
+    r = _rt(doc)
+    assert r.layout(0)["hidden_columns"] == ["B", "C", "D"]
+    r.set_hidden(0, cols=("A", "F"), hidden=False)
+    layout = _rt(r).layout(0)
+    assert layout["hidden_columns"] == []
+    # Default width (64 px), not openpyxl's 13; untouched columns get no entry.
+    assert layout["column_widths"] == {"B": 9.140625, "C": 30, "D": 9.140625}
+
+
+def test_hiding_every_column_to_the_right_writes_one_entry(tmp_path: Path) -> None:
+    doc = _doc()
+    doc.set_column_width(0, "F", 20)
+    doc.set_hidden(0, cols=("D", "XFD"))
+    spans = re.findall(r'min="(\d+)" max="(\d+)"', _view_xml(doc, tmp_path))
+    assert spans == [("4", "5"), ("6", "6"), ("7", "16384")]
+    doc.set_hidden(0, cols=("H", "XFD"), hidden=False)
+    assert _rt(doc).layout(0)["hidden_columns"] == ["D", "E", "F", "G"]
+
+
+def test_unhiding_restores_zero_sizes_and_adds_no_rows() -> None:
+    doc = _doc()
+    doc.set_row_height(0, 2, 0)
+    doc.set_row_height(0, 3, 30)
+    doc.set_column_width(0, "B", 0)
+    doc.set_hidden(0, rows=(3, 3))
+    doc.set_hidden(0, rows=(1, 5000), cols=("A", "C"), hidden=False)
+    layout = _rt(doc).layout(0)
+    assert layout["row_heights"] == {3: 30}
+    assert layout["hidden_rows"] == []
+    assert layout["column_widths"] == {"B": 9.140625}
+    assert len(doc.native.worksheets[0].row_dimensions) < 10
 
 
 def test_hide_and_unhide_rows_cols() -> None:

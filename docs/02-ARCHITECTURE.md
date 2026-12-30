@@ -191,6 +191,10 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
 - 試算表查詢（`anydoc.server.sheets`，T113）：`/docs/{id}/sheets`、`/docs/{id}/cells?sheet=&range=&styles=`；`styles=true` 另外回傳
   有格式的空白儲存格（`type: "blank"`，XLSX/XLS）。`column_widths` 會展開共用的 `<col min max>`（至第 256 欄或最後使用欄），
   修改其中一欄時先拆分該項目，避免寫出重疊的 `<col>`。
+- 試算表格線幾何（T113e）：前端 `web/src/spreadsheet-axis.ts` 的 `Axis` 描述一個方向的列或欄（大小 0 = 隱藏），虛擬化、捲動、
+  鍵盤移動與凍結位置都由它計算，不得再假設固定列高。凍結的列/欄以 `position: sticky` 固定且永遠渲染，合併儲存格依窗格分段
+  （`mergeLayout` 的 `piece`）。伺服器的凍結列欄數一律以 `formats.xlsx.style.frozen_counts` 取得：`pane.topLeftCell`
+  是捲動後顯示的第一格，不等於凍結位置。
 - 編輯端點（`anydoc.server.edits`，可脫離框架單獨使用）：`GET /docs/{id}/operations`（該格式可用操作與參數 JSON Schema）、
   `POST /docs/{id}/edit`（body `{"operations": [{"op": "rotate_pages", "params": {...}}]}`，最多 100 個，依序套用為一個可復原步驟，
   任一失敗則文件不變；參數以 pydantic 白名單模型驗證（`extra="forbid"`），不開放 `font_path`、`password` 等伺服器端選項）、

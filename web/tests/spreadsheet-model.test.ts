@@ -1,17 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { CellData, SheetInfo } from "../src/api";
 import {
-  anchorCell,
-  expandToMerges,
-  mergedRanges,
-  mergeLayout,
-  mergeLosesValues,
-  mergeOperation,
-  moveOverMerges,
-  selectedRange,
-  structureOperations,
   alignmentOf,
   alignsRight,
+  anchorCell,
   blockOf,
   blockRange,
   cellName,
@@ -25,15 +17,25 @@ import {
   DEFAULT_COLUMN_PX,
   displayText,
   editText,
+  expandToMerges,
   fillCss,
   formatNumber,
   formatOperation,
+  freezeCell,
+  frozenCounts,
+  gridAxes,
   gridExtent,
+  hiddenOperation,
   inRange,
   MAX_COLUMN_PX,
   MAX_GRID_COLUMNS,
   MAX_ROW,
+  mergedRanges,
+  mergeLayout,
+  mergeLosesValues,
+  mergeOperation,
   movedSheetIndex,
+  moveOverMerges,
   moveSelection,
   newSheetName,
   parseCellName,
@@ -43,9 +45,14 @@ import {
   rangeName,
   rangeOf,
   rangeSize,
+  rowHeightOperations,
+  rowPoints,
+  rowPx,
   selectCell,
+  selectedRange,
   selectSpan,
   sheetNameError,
+  structureOperations,
   visibleRows,
   visibleSheets,
   writeOperation,
@@ -125,9 +132,18 @@ describe("grid extent and data blocks", () => {
   });
 
   it("computes the rows to render for a scroll position", () => {
-    expect(visibleRows(0, 240, 100, 0)).toEqual({ first: 1, last: 10 });
-    expect(visibleRows(240, 240, 100, 5)).toEqual({ first: 6, last: 25 });
-    expect(visibleRows(0, 240, 3)).toEqual({ first: 1, last: 3 });
+    const { rows } = gridAxes(undefined);
+    expect(visibleRows(rows, 0, 240, 100, 0, 0)).toEqual({ first: 1, last: 10 });
+    expect(visibleRows(rows, 240, 240, 100, 0, 5)).toEqual({ first: 6, last: 25 });
+    expect(visibleRows(rows, 0, 240, 3)).toEqual({ first: 1, last: 3 });
+    // Two frozen rows cover the first 48 px of the viewport.
+    expect(visibleRows(rows, 0, 240, 100, 2, 0)).toEqual({ first: 3, last: 10 });
+    expect(visibleRows(rows, 240, 240, 100, 2, 0)).toEqual({ first: 13, last: 20 });
+    expect(visibleRows(rows, 240, 240, 100, 2, 50)).toEqual({ first: 3, last: 70 });
+    // Tall and hidden rows.
+    const uneven = gridAxes({ row_heights: { 1: 75 }, hidden_rows: [2, 3] }).rows;
+    expect(visibleRows(uneven, 0, 240, 100, 0, 0)).toEqual({ first: 1, last: 8 });
+    expect(visibleRows(uneven, 120, 48, 100, 0, 1)).toEqual({ first: 1, last: 6 });
   });
 
   it("converts Excel column widths to pixels", () => {
@@ -377,12 +393,28 @@ describe("merged cells", () => {
   });
 
   it("lays merges out within the rendered rows and columns", () => {
-    const layout = mergeLayout(merges, 3, 10, 3);
+    const upTo = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    const layout = mergeLayout(merges, [[], upTo(3, 10)], [[], [1, 2, 3]]);
     expect(layout.get("B3")).toEqual({ anchor: { row: 2, col: 2 }, rowSpan: 1, colSpan: 2 });
     expect(layout.get("C3")).toBeNull();
     expect(layout.get("C4")).toEqual({ anchor: { row: 4, col: 3 }, rowSpan: 1, colSpan: 1 });
     expect(layout.has("B2")).toBe(false);
-    expect(mergeLayout(merges, 5, 10, 26).size).toBe(0);
+    expect(mergeLayout(merges, [[], upTo(5, 10)], [[], upTo(1, 26)]).size).toBe(0);
+  });
+
+  it("draws one piece of a merge per pane and leaves out hidden rows and columns", () => {
+    const wide = mergedRanges({ merged: ["A1:D3"] });
+    const cut = mergeLayout(wide, [[1], [2, 3, 4]], [[1], [2, 3, 4, 5]]);
+    const anchor = { row: 1, col: 1 };
+    expect(cut.get("A1")).toEqual({ anchor, rowSpan: 1, colSpan: 1, piece: { row: 1, col: 1 } });
+    expect(cut.get("B1")).toEqual({ anchor, rowSpan: 1, colSpan: 3, piece: { row: 1, col: 2 } });
+    expect(cut.get("A2")).toEqual({ anchor, rowSpan: 2, colSpan: 1, piece: { row: 2, col: 1 } });
+    expect(cut.get("B2")).toEqual({ anchor, rowSpan: 2, colSpan: 3, piece: { row: 2, col: 2 } });
+    expect(cut.get("C3")).toBeNull();
+    const hidden = mergeLayout(wide, [[], [2, 5]], [[], [1, 2, 4]]);
+    expect(hidden.get("A2")).toEqual({ anchor, rowSpan: 1, colSpan: 3 });
+    expect(mergeLayout(wide, [[], [4, 5]], [[], [1]]).size).toBe(0);
+    expect(mergeLayout(wide, [[], [1]], [[], [5]]).size).toBe(0);
   });
 
   it("builds merge and unmerge operations", () => {
@@ -402,6 +434,56 @@ describe("merged cells", () => {
     const range = parseRange("A1:B2")!;
     expect(mergeLosesValues(range, new Map([at("A1"), at("C1"), at("B2", "blank")]))).toBe(false);
     expect(mergeLosesValues(range, new Map([at("B2")]))).toBe(true);
+  });
+});
+
+describe("row heights, hidden and frozen rows and columns", () => {
+  it("reads the geometry of a sheet", () => {
+    const { rows, columns } = gridAxes({
+      row_heights: { 2: 30, 3: 0, 4: 15 },
+      hidden_rows: [6],
+      column_widths: { A: 20, B: 0 },
+      hidden_columns: ["D", "A", "?"],
+    });
+    expect([1, 2, 3, 4, 5, 6].map((i) => rows.size(i))).toEqual([24, 48, 0, 24, 24, 0]);
+    expect([1, 2, 3, 4].map((i) => columns.size(i))).toEqual([0, 0, 64, 0]);
+    expect(frozenCounts({ freeze_panes: "C4" })).toEqual({ rows: 3, columns: 2 });
+    expect(frozenCounts({ freeze_panes: null })).toEqual({ rows: 0, columns: 0 });
+    expect(frozenCounts(undefined)).toEqual({ rows: 0, columns: 0 });
+  });
+
+  it("converts and applies row heights", () => {
+    for (const px of [4, 20, 24, 100, 654]) expect(rowPx(rowPoints(px))).toBe(px);
+    expect([rowPx(15), rowPx(0), rowPx(1), rowPx(409), rowPx(NaN)]).toEqual([24, 0, 4, 654, 24]);
+    const rows = (s: Parameters<typeof rowHeightOperations>[3], row: number) => rowHeightOperations(0, row, 48, s).map((o) => o.params!.row);
+    expect(rowHeightOperations(1, 2, 48, selectCell({ row: 9, col: 1 }))).toEqual([{ op: "set_row_height", params: { sheet: 1, row: 2, height: 30 } }]);
+    expect(rows(selectSpan("rows", 2, 4), 3)).toEqual([2, 3, 4]);
+    expect(rows(selectSpan("rows", 2, 4), 5)).toEqual([5]);
+    expect(rows(selectSpan("rows", 1, 101), 5)).toEqual([5]);
+    expect(rows(selectSpan("cols", 2, 4), 3)).toEqual([3]);
+  });
+
+  it("builds hide and freeze operations", () => {
+    expect(hiddenOperation(0, "rows", 2, 5, true)).toEqual({ op: "set_hidden", params: { sheet: 0, rows: [2, 5], hidden: true } });
+    expect(hiddenOperation(1, "cols", 2, 27, false)).toEqual({ op: "set_hidden", params: { sheet: 1, cols: ["B", "AA"], hidden: false } });
+    const freeze = (text: string) => freezeCell(rangeOf(parseSelection(text)!));
+    expect([freeze("B3:C9"), freeze("3:4"), freeze("C:D"), freeze("A1"), freeze("A:B")]).toEqual(["B3", "A3", "C1", null, null]);
+  });
+
+  it("moves over hidden rows and columns, also out of merges", () => {
+    const axes = gridAxes({ hidden_rows: [2, 3, 7], hidden_columns: ["B"] });
+    const merges = mergedRanges({ merged: ["C5:C6"] });
+    const step = (from: string, dRow: number, dCol: number, extend = false) =>
+      rangeName(rangeOf(moveOverMerges(parseSelection(from)!, dRow, dCol, extend, 100, 26, merges, axes)));
+    expect(step("A1", 1, 0)).toBe("A4");
+    expect(step("A4", -1, 0)).toBe("A1");
+    expect(step("A1", 0, 1)).toBe("C1");
+    expect(step("C5", 1, 0)).toBe("C8");
+    expect(step("C8", -1, 0)).toBe("C5");
+    expect(step("A1", 1, 0, true)).toBe("A1:A4");
+    expect(step("1:1", 1, 0, true)).toBe("1:4");
+    expect(step("A:A", 0, 1, true)).toBe("A:C");
+    expect(step("Z100", 1, 1)).toBe("Z100");
   });
 });
 

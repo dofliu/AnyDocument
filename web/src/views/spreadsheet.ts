@@ -1,8 +1,8 @@
 /**
  * Spreadsheet view (T113): a virtualised cell grid with column/row headers, sheet
  * tabs (add, rename, copy, move, delete), a name box and formula bar, cell editing,
- * a formatting toolbar, column resizing, merged cells, inserting/deleting rows and
- * columns (context menu) and undo/redo.
+ * a formatting toolbar, column and row resizing, merged cells, frozen panes,
+ * inserting/deleting/hiding rows and columns (context menu) and undo/redo.
  *
  * Cells come from `GET /docs/{id}/cells` in blocks of rows; sheets from
  * `GET /docs/{id}/sheets`. Editing (XLSX only) sends operations such as `set_cell`,
@@ -24,23 +24,30 @@ import {
   cellName,
   clearOperation,
   columnLetter,
-  columnPx,
   columnWidthOperations,
   copySheetName,
   displayText,
   editText,
   fillCss,
   formatOperation,
+  freezeCell,
+  frozenCounts,
+  gridAxes,
   gridExtent,
+  hiddenOperation,
   inRange,
   MAX_COLUMN_PX,
   MAX_GRID_COLUMNS,
+  MAX_HIDE_ROWS,
   MAX_ROW,
+  MAX_ROW_PX,
+  mergeAt,
   mergedRanges,
   mergeLayout,
   mergeLosesValues,
   mergeOperation,
   MIN_COLUMN_PX,
+  MIN_ROW_PX,
   movedSheetIndex,
   moveOverMerges,
   newSheetName,
@@ -48,6 +55,7 @@ import {
   parseSelection,
   rangeName,
   ROW_HEIGHT,
+  rowHeightOperations,
   selectCell,
   selectedRange,
   selectSpan,
@@ -60,14 +68,21 @@ import {
   type CellPos,
   type CellRange,
   type FormatChange,
+  type MergeSpan,
   type SheetSelection,
 } from "../spreadsheet-model";
 import { describeError } from "./home";
 
 /** Width (CSS px) of the row-number column. */
 const ROW_HEAD_PX = 52;
+/** Height (CSS px) of the column-letter row. */
+const COLUMN_HEAD_PX = ROW_HEIGHT;
 /** Viewport height assumed when the layout reports none (e.g. before attachment). */
 const FALLBACK_VIEWPORT = 480;
+const FALLBACK_VIEWPORT_WIDTH = 800;
+/** Space (CSS px) that must stay scrollable beside frozen panes, else they are not held in place. */
+const MIN_SCROLL_HEIGHT = 2 * ROW_HEIGHT;
+const MIN_SCROLL_WIDTH = 100;
 
 /** Readable names of the edit operations this view sends (undo/redo tooltips). */
 const OPERATION_LABELS: Readonly<Record<string, string>> = {
@@ -84,6 +99,9 @@ const OPERATION_LABELS: Readonly<Record<string, string>> = {
   set_alignment: "對齊",
   set_number_format: "數值格式",
   set_column_width: "調整欄寬",
+  set_row_height: "調整列高",
+  set_hidden: "隱藏/取消隱藏",
+  freeze_panes: "凍結窗格",
   insert_rows: "插入列",
   delete_rows: "刪除列",
   insert_cols: "插入欄",
@@ -110,14 +128,22 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   let generation = 0;
   let selection: SheetSelection = selectCell({ row: 1, col: 1 });
   let extent = { rows: 100, columns: 26 };
-  let widths: number[] = [];
+  let axes = gridAxes(undefined);
+  /** Leading rows/columns held in place while scrolling. */
+  let frozen = { rows: 0, columns: 0 };
+  /** The visible columns: frozen ones and the others. */
+  let columnPanes: number[][] = [[], []];
+  /** Merged ranges drawn by a cell; only the first piece of a cut merge holds the editor. */
+  const spans = new WeakMap<HTMLElement, { span: MergeSpan; primary: boolean }>();
+  /** Select the first visible cell with the next layout (another sheet is shown). */
+  let atHome = true;
   let merges: CellRange[] = [];
   let cells = new Map<string, CellData>();
   const blocks = new Map<number, Promise<void>>();
   let editing: { pos: CellPos; mode: EditMode } | null = null;
   let barEditing = false;
   let dragging: "cells" | "rows" | "cols" | null = null;
-  let resizing: { col: number; startX: number; startPx: number; px: number } | null = null;
+  let resizing: { axis: "rows" | "columns"; index: number; start: number; startPx: number; px: number } | null = null;
   let menu: HTMLElement | null = null;
   let renderedRows = { first: 0, last: -1 };
   let frame = 0;
@@ -163,6 +189,8 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     ...NUMBER_FORMATS.map(({ code, label }) => h("option", { text: label, attrs: { value: code } })),
   );
   const mergeButton = button("合併", "sheet-merge", "合併儲存格");
+  const freezeButton = button("凍結 ▾", "sheet-freeze", "凍結窗格");
+  freezeButton.setAttribute("aria-haspopup", "menu");
   const customFormat = h("option", { attrs: { value: "" } });
   const formatBar = h(
     "div",
@@ -170,7 +198,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     h("div", { class: "tool-group" }, boldButton, italicButton),
     h("div", { class: "tool-group" }, fillButton, fillColor, noFillButton),
     h("div", { class: "tool-group" }, ...Object.values(alignButtons)),
-    h("div", { class: "tool-group" }, mergeButton),
+    h("div", { class: "tool-group" }, mergeButton, freezeButton),
     h("div", { class: "tool-group" }, formatSelect),
   );
   formatBar.hidden = true;
@@ -234,38 +262,77 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     const current = sheet();
     merges = mergedRanges(current);
     extent = current ? gridExtent(current, selection.focus) : { rows: 100, columns: 26 };
-    const declared = current?.column_widths ?? {};
-    widths = Array.from({ length: extent.columns }, (_, i) => columnPx(declared[columnLetter(i + 1)]));
+    axes = gridAxes(current);
+    frozen = heldPanes();
+    columnPanes = [axes.columns.visible(1, frozen.columns), axes.columns.visible(frozen.columns + 1, extent.columns)];
+  }
+
+  /** The frozen rows/columns that fit the viewport; larger panes would leave nothing to scroll. */
+  function heldPanes(): { rows: number; columns: number } {
+    const wanted = frozenCounts(sheet());
+    const width = scroller.clientWidth || FALLBACK_VIEWPORT_WIDTH;
+    const rowsFit = COLUMN_HEAD_PX + axes.rows.offset(wanted.rows + 1) + MIN_SCROLL_HEIGHT <= viewportHeight();
+    const columnsFit = ROW_HEAD_PX + axes.columns.offset(wanted.columns + 1) + MIN_SCROLL_WIDTH <= width;
+    return {
+      rows: rowsFit && wanted.rows < extent.rows ? wanted.rows : 0,
+      columns: columnsFit && wanted.columns < extent.columns ? wanted.columns : 0,
+    };
   }
 
   function tableWidth(): string {
-    return `${ROW_HEAD_PX + widths.reduce((a, b) => a + b, 0)}px`;
+    return `${ROW_HEAD_PX + axes.columns.offset(extent.columns + 1)}px`;
+  }
+
+  /** Mark a header next to hidden rows/columns. */
+  function markHidden(th: HTMLElement, axis: "rows" | "columns", index: number): void {
+    const line = axes[axis];
+    const after = index < line.count && line.isHidden(index + 1);
+    const before = index === line.first() && index > 1;
+    th.classList.toggle("before-hidden", after);
+    th.classList.toggle("after-hidden", before);
+    if (after || before) th.title = axis === "rows" ? "旁邊有隱藏的列" : "旁邊有隱藏的欄";
+  }
+
+  /** Hold a cell of a frozen column in place. */
+  function holdColumn(cell: HTMLElement, col: number, right = col): void {
+    if (col > frozen.columns) return;
+    cell.classList.add("frozen-col");
+    cell.style.left = `${ROW_HEAD_PX + axes.columns.offset(col)}px`;
+    if (right === columnPanes[0]!.at(-1)) cell.classList.add("frozen-right");
   }
 
   function buildHeader(): void {
+    const columns = columnPanes.flat();
     colgroup.replaceChildren(
       h("col", { attrs: { style: `width:${ROW_HEAD_PX}px` } }),
-      ...widths.map((w) => h("col", { attrs: { style: `width:${w}px` } })),
+      ...columns.map((col) => h("col", { attrs: { "data-col": String(col), style: `width:${axes.columns.size(col)}px` } })),
     );
+    headRow.style.height = `${COLUMN_HEAD_PX}px`;
     headRow.replaceChildren(
       h("th", { class: "corner", attrs: { scope: "col", title: "選取使用範圍 (Ctrl+A)" } }),
-      ...widths.map((_, i) =>
-        h(
+      ...columns.map((col) => {
+        const th = h(
           "th",
-          { text: columnLetter(i + 1), attrs: { scope: "col", "data-col": String(i + 1) } },
-          editable && h("span", { class: "col-resize", attrs: { "data-resize": String(i + 1), "aria-hidden": "true" } }),
-        ),
-      ),
+          { text: columnLetter(col), attrs: { scope: "col", "data-col": String(col) } },
+          editable && h("span", { class: "col-resize", attrs: { "data-resize": String(col), "aria-hidden": "true" } }),
+        );
+        holdColumn(th, col);
+        markHidden(th, "columns", col);
+        return th;
+      }),
     );
     table.style.width = tableWidth();
   }
 
   function fillCell(td: HTMLTableCellElement, pos: CellPos): void {
     const cell = cellAt(pos);
-    const editingHere = editing !== null && editing.pos.row === pos.row && editing.pos.col === pos.col;
+    const drawn = spans.get(td);
+    const editingHere = editing !== null && editing.pos.row === pos.row && editing.pos.col === pos.col && drawn?.primary !== false;
     // Re-attaching an open editor would drop its focus and commit half-typed text.
-    if (!editingHere) td.textContent = displayText(cell);
-    else if (!td.contains(editor)) td.replaceChildren(editor);
+    if (editingHere) {
+      if (!td.contains(editor)) td.replaceChildren(editor);
+    } else if (drawn?.span.piece) td.replaceChildren(mergeText(drawn.span, displayText(cell)));
+    else td.textContent = displayText(cell);
     td.classList.toggle("num", alignsRight(cell));
     td.classList.toggle("bold", cell?.bold === true);
     td.classList.toggle("italic", cell?.italic === true);
@@ -276,52 +343,105 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     td.style.textAlign = alignmentOf(cell) ?? "";
   }
 
+  /** The text of a merge cut by frozen panes, laid out over the whole merge; each piece shows its part. */
+  function mergeText({ anchor, piece }: MergeSpan, text: string): HTMLElement {
+    const merge = mergeAt(merges, anchor)!;
+    const { rows, columns } = axes;
+    const el = h("div", { class: "merge-text", text });
+    const box = {
+      left: columns.offset(merge.left) - columns.offset(piece!.col),
+      top: rows.offset(merge.top) - rows.offset(piece!.row),
+      width: columns.offset(merge.right + 1) - columns.offset(merge.left) - 1,
+      height: rows.offset(merge.bottom + 1) - rows.offset(merge.top) - 1,
+    };
+    for (const [name, px] of Object.entries(box)) el.style.setProperty(name, `${px}px`);
+    el.style.lineHeight = `${box.height}px`;
+    return el;
+  }
+
   function viewportHeight(): number {
     return scroller.clientHeight || FALLBACK_VIEWPORT;
   }
 
-  /** Render the rows in (and near) the viewport, with spacer rows for the rest. */
+  /** Set the height of a table row; low rows also need a lower line. */
+  function setRowPx(tr: HTMLElement, px: number): void {
+    tr.style.height = `${px}px`;
+    tr.style.setProperty("--row-px", `${px}px`);
+  }
+
+  /** Render the frozen rows and those in (and near) the viewport, with spacer rows for the rest. */
   function renderRows(force = false): void {
-    const { first, last } = visibleRows(scroller.scrollTop, viewportHeight(), extent.rows);
+    const { first, last } = visibleRows(axes.rows, scroller.scrollTop, viewportHeight() - COLUMN_HEAD_PX, extent.rows, frozen.rows);
     if (!force && first === renderedRows.first && last === renderedRows.last) return;
     renderedRows = { first, last };
     const range = selected();
     const cursor = active();
-    const layout = mergeLayout(merges, first, last, extent.columns);
+    const rowPanes = [axes.rows.visible(1, frozen.rows), axes.rows.visible(first, last)];
+    const layout = mergeLayout(merges, rowPanes, columnPanes);
+    const columns = columnPanes.flat();
+    const drawn = new Set<string>();
     const rows: HTMLTableRowElement[] = [];
-    const spacer = (height: number) => {
+    const addSpacer = (height: number) => {
+      if (height <= 0) return;
       const tr = h("tr", { class: "spacer", attrs: { "aria-hidden": "true" } });
       tr.style.height = `${height}px`;
-      tr.append(h("td", { attrs: { colspan: String(extent.columns + 1) } }));
-      return tr;
+      tr.append(h("td", { attrs: { colspan: String(columns.length + 1) } }));
+      rows.push(tr);
     };
-    if (first > 1) rows.push(spacer((first - 1) * ROW_HEIGHT));
-    for (let row = first; row <= last; row++) {
+    const addRow = (row: number) => {
+      const held = row <= frozen.rows;
       const tr = h("tr", { attrs: { "data-row": String(row) } });
-      tr.append(h("th", { text: String(row), class: "row-head", attrs: { scope: "row" } }));
-      for (let col = 1; col <= extent.columns; col++) {
+      setRowPx(tr, axes.rows.size(row));
+      const hold = (cell: HTMLElement, bottom = row) => {
+        if (!held) return;
+        cell.classList.add("frozen-row");
+        cell.style.top = `${COLUMN_HEAD_PX + axes.rows.offset(row)}px`;
+        if (bottom === rowPanes[0]!.at(-1)) cell.classList.add("frozen-bottom");
+      };
+      const th = h(
+        "th",
+        { text: String(row), class: "row-head", attrs: { scope: "row" } },
+        editable && h("span", { class: "row-resize", attrs: { "data-resize-row": String(row), "aria-hidden": "true" } }),
+      );
+      hold(th);
+      markHidden(th, "rows", row);
+      tr.append(th);
+      columns.forEach((col, at) => {
         const span = layout.get(cellName({ row, col }));
-        if (span === null) continue;
+        if (span === null) return;
         const pos = span?.anchor ?? { row, col };
         const td = h("td", { attrs: { "data-row": String(pos.row), "data-col": String(pos.col), role: "gridcell" } });
+        let [bottom, right] = [row, col];
         if (span) {
           td.classList.add("merged");
           td.rowSpan = span.rowSpan;
           td.colSpan = span.colSpan;
-          // The value of a tall merge may belong to rows that are not rendered.
-          if (pos.row < first) ensureBlocks(pos.row, pos.row);
+          const name = cellName(pos);
+          spans.set(td, { span, primary: !drawn.has(name) });
+          drawn.add(name);
+          right = columns[at + span.colSpan - 1]!;
+          const pane = rowPanes[held ? 0 : 1]!;
+          bottom = pane[pane.indexOf(row) + span.rowSpan - 1]!;
+          // The value of a tall merge may belong to a row that is not rendered.
+          if (pos.row !== row) ensureBlocks([pos.row]);
         }
+        hold(td, bottom);
+        holdColumn(td, col, right);
         fillCell(td, pos);
         markCell(td, pos, range, cursor);
         tr.append(td);
-      }
+      });
       rows.push(tr);
-    }
-    if (last < extent.rows) rows.push(spacer((extent.rows - last) * ROW_HEIGHT));
+    };
+    const { rows: axis } = axes;
+    rowPanes[0]!.forEach(addRow);
+    addSpacer(axis.offset(first) - axis.offset(frozen.rows + 1));
+    rowPanes[1]!.forEach(addRow);
+    addSpacer(axis.offset(extent.rows + 1) - axis.offset(last + 1));
     const editorFocused = document.activeElement === editor;
     body.replaceChildren(...rows);
     if (editorFocused && editor.isConnected) editor.focus();
-    ensureBlocks(first, last);
+    ensureBlocks(rowPanes.flat());
   }
 
   function markCell(td: HTMLElement, pos: CellPos, range: CellRange, cursor: CellPos): void {
@@ -359,9 +479,9 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     if (!barEditing && !editing) updateFormulaBar();
   }
 
-  /** Fetch the data blocks covering rows `first`..`last` that are not loaded yet. */
-  function ensureBlocks(first: number, last: number): void {
-    for (let block = blockOf(first); block <= blockOf(last); block++) {
+  /** Fetch the data blocks covering `rows` that are not loaded yet. */
+  function ensureBlocks(rows: readonly number[]): void {
+    for (const block of new Set(rows.map(blockOf))) {
       if (blocks.has(block)) continue;
       const gen = generation;
       const columns = extent.columns;
@@ -445,9 +565,15 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     versionText.textContent = editable && history ? `版本 ${history.version}` : "";
     const range = selected();
     const current = sheet();
-    statusText.textContent = current
-      ? `${current.name}｜已使用 ${current.dimensions ?? "（空白）"}${range.top !== range.bottom || range.left !== range.right ? `｜選取 ${rangeName(range)}` : ""}`
-      : "";
+    const parts = current ? [current.name, `已使用 ${current.dimensions ?? "（空白）"}`] : [];
+    if (range.top !== range.bottom || range.left !== range.right) parts.push(`選取 ${rangeName(range)}`);
+    const wanted = frozenCounts(current);
+    if (wanted.rows || wanted.columns) {
+      const held = wanted.rows === frozen.rows && wanted.columns === frozen.columns;
+      parts.push(`${paneText(wanted.rows, wanted.columns)}${held ? "" : "（超出畫面，未全部固定）"}`);
+    }
+    statusText.textContent = current ? parts.join("｜") : "";
+    root.dataset.frozen = current?.freeze_panes ?? "";
     root.dataset.sheet = String(sheetIndex);
     root.dataset.active = cellName(active());
     root.dataset.selection = rangeName(range);
@@ -495,6 +621,11 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     cells = new Map();
     blocks.clear();
     computeLayout();
+    if (atHome) {
+      atHome = false;
+      selection = selectCell({ row: axes.rows.first(), col: Math.min(axes.columns.first(), MAX_GRID_COLUMNS) });
+      computeLayout();
+    }
     buildHeader();
     renderRows(true);
     refreshMarks();
@@ -502,18 +633,22 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     updateControls();
   }
 
-  /** Scroll so that `pos` is inside the viewport. */
+  /** Scroll so that `pos` is inside the scrolling part of the viewport. */
   function scrollToCell(pos: CellPos): void {
-    const head = headRow.offsetHeight || ROW_HEIGHT;
-    const top = (pos.row - 1) * ROW_HEIGHT;
-    const height = viewportHeight() - head;
-    if (top < scroller.scrollTop) scroller.scrollTop = top;
-    else if (top + ROW_HEIGHT > scroller.scrollTop + height) scroller.scrollTop = top + ROW_HEIGHT - height;
-    const left = widths.slice(0, pos.col - 1).reduce((a, b) => a + b, 0);
-    const width = widths[pos.col - 1] ?? 0;
-    const visible = (scroller.clientWidth || 800) - ROW_HEAD_PX;
-    if (left < scroller.scrollLeft) scroller.scrollLeft = left;
-    else if (left + width > scroller.scrollLeft + visible) scroller.scrollLeft = left + width - visible;
+    if (pos.row > frozen.rows) {
+      const top = axes.rows.offset(pos.row);
+      const end = top + axes.rows.size(pos.row) - (viewportHeight() - COLUMN_HEAD_PX);
+      const start = top - axes.rows.offset(frozen.rows + 1);
+      if (start < scroller.scrollTop) scroller.scrollTop = start;
+      else if (end > scroller.scrollTop) scroller.scrollTop = Math.min(end, start);
+    }
+    if (pos.col > frozen.columns) {
+      const left = axes.columns.offset(pos.col);
+      const end = left + axes.columns.size(pos.col) - ((scroller.clientWidth || FALLBACK_VIEWPORT_WIDTH) - ROW_HEAD_PX);
+      const start = left - axes.columns.offset(frozen.columns + 1);
+      if (start < scroller.scrollLeft) scroller.scrollLeft = start;
+      else if (end > scroller.scrollLeft) scroller.scrollLeft = Math.min(end, start);
+    }
   }
 
   function setSelection(next: SheetSelection, scroll = true): void {
@@ -567,8 +702,9 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     }
   }
 
-  /** Select A1 and scroll to the top left (when another sheet is shown). */
+  /** Select the first cell and scroll to the top left (when another sheet is shown). */
   function resetPosition(): void {
+    atHome = true;
     selection = selectCell({ row: 1, col: 1 });
     scroller.scrollTop = 0;
     scroller.scrollLeft = 0;
@@ -794,12 +930,14 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
       items.push(
         menuItem(`在上方插入 ${rows} 列`, "cell-menu-insert-rows", () => changeStructure("insert", "rows"), tooMany),
         menuItem(`刪除 ${rows} 列`, "cell-menu-delete-rows", () => changeStructure("delete", "rows"), tooMany),
+        ...hiddenItems("rows", range),
       );
     }
     if (span !== "rows") {
       items.push(
         menuItem(`在左側插入 ${columns} 欄`, "cell-menu-insert-cols", () => changeStructure("insert", "cols")),
         menuItem(`刪除 ${columns} 欄`, "cell-menu-delete-cols", () => changeStructure("delete", "cols")),
+        ...hiddenItems("cols", range),
       );
     }
     const operation = mergeOperation(sheetIndex, selection, merges);
@@ -814,6 +952,71 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   }
 
   mergeButton.addEventListener("click", toggleMerge);
+
+  /** The row/column that becomes active when `first`..`last` are hidden; null when none is left. */
+  function neighbour(axis: "rows" | "columns", first: number, last: number): number | null {
+    const line = axes[axis];
+    const after = line.step(last, 1, axis === "rows" ? MAX_ROW : MAX_GRID_COLUMNS);
+    if (after !== last) return after;
+    const before = line.step(first, -1);
+    return before !== first ? before : null;
+  }
+
+  /** Menu items that hide the selected rows/columns and show hidden ones in or next to them. */
+  function hiddenItems(span: "rows" | "cols", range: CellRange): HTMLButtonElement[] {
+    const axis = span === "rows" ? "rows" : "columns";
+    const unit = span === "rows" ? "列" : "欄";
+    const [first, last] = span === "rows" ? [range.top, range.bottom] : [range.left, range.right];
+    const items: HTMLButtonElement[] = [];
+    if (selection.span === span) {
+      const next = neighbour(axis, first, last);
+      const count = last - first + 1;
+      const hide = () => {
+        if (busy || next === null) return;
+        void run(async () => {
+          await ctx.api.edit(doc.id, [hiddenOperation(sheetIndex, span, first, last, true)]);
+          selection = selectSpan(span, next);
+        });
+      };
+      items.push(menuItem(`隱藏 ${count} ${unit}`, `cell-menu-hide-${span}`, hide, next === null || (span === "rows" && count > MAX_HIDE_ROWS)));
+    }
+    const hidden = axes[axis].hiddenNear(first, last);
+    if (hidden) {
+      const show = () => {
+        if (!busy) void run(() => ctx.api.edit(doc.id, [hiddenOperation(sheetIndex, span, hidden.first, hidden.last, false)]));
+      };
+      items.push(menuItem(`取消隱藏 ${hidden.count} ${unit}`, `cell-menu-unhide-${span}`, show));
+    }
+    return items;
+  }
+
+  function paneText(rows: number, columns: number): string {
+    return `凍結${[rows && `前 ${rows} 列`, columns && `前 ${columns} 欄`].filter(Boolean).join("與")}`;
+  }
+
+  /** Open the menu that freezes panes at the selection, the first row or column, or unfreezes them. */
+  function openFreezeMenu(): void {
+    if (editing) finishEdit(0, 0);
+    if (!editable || busy) return;
+    const freeze = (cell: string | null) => () => {
+      if (!busy) void run(() => ctx.api.edit(doc.id, [{ op: "freeze_panes", params: { sheet: sheetIndex, cell } }]));
+    };
+    const range = selected();
+    const cell = freezeCell(range);
+    const current = sheet()?.freeze_panes ?? null;
+    const items = [
+      menuItem(cell ? paneText(range.top - 1, range.left - 1) : "凍結窗格（先選取 A1 以外的儲存格）", "freeze-menu-here", freeze(cell), !cell || cell === current),
+      menuItem("凍結首列", "freeze-menu-row", freeze("A2"), current === "A2"),
+      menuItem("凍結首欄", "freeze-menu-col", freeze("B1"), current === "B1"),
+      menuItem("取消凍結窗格", "freeze-menu-none", freeze(null), !current),
+    ];
+    const opened = showMenu("凍結窗格選單", "freeze-menu", items, freezeButton);
+    const box = freezeButton.getBoundingClientRect();
+    opened.style.left = `${Math.max(0, Math.min(box.left, window.innerWidth - opened.offsetWidth))}px`;
+    opened.style.top = `${box.bottom}px`;
+    items.find((el) => !el.disabled)?.focus();
+  }
+  freezeButton.addEventListener("click", openFreezeMenu);
 
   const closeMenuOutside = (event: Event) => {
     if (menu && !menu.contains(event.target as Node)) closeMenu();
@@ -865,6 +1068,12 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   function startEdit(mode: EditMode, initial?: string): void {
     if (!editable || busy) return;
     const pos = active();
+    if (!mergeAt(merges, pos) && (axes.rows.isHidden(pos.row) || axes.columns.isHidden(pos.col))) {
+      // A hidden cell (reached through the name box) is edited in the formula bar.
+      formulaInput.focus();
+      if (initial !== undefined) formulaInput.value = initial;
+      return;
+    }
     editing = { pos, mode };
     editor.value = initial ?? editText(cellAt(pos));
     scrollToCell(pos);
@@ -895,7 +1104,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   /** Write `text` into `pos`, then move the selection by `(dRow, dCol)`. */
   function commit(pos: CellPos, text: string, dRow: number, dCol: number): void {
     const operation = writeOperation(sheetIndex, pos, text, cellAt(pos));
-    const next = moveOverMerges(selectCell(pos), dRow, dCol, false, MAX_ROW, MAX_GRID_COLUMNS, merges);
+    const next = moveOverMerges(selectCell(pos), dRow, dCol, false, MAX_ROW, MAX_GRID_COLUMNS, merges, axes);
     if (operation) {
       // Show the typed text until the grid is re-read.
       cells.set(cellName(pos), {
@@ -1041,13 +1250,14 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     if (mouse.button !== 0) return;
     const target = event.target as HTMLElement;
     if (target.closest(".cell-editor")) return;
-    const grip = target.closest<HTMLElement>("[data-resize]");
+    const grip = target.closest<HTMLElement>("[data-resize], [data-resize-row]");
     if (grip) {
       event.preventDefault();
       if (busy) return;
-      const col = Number(grip.dataset.resize);
-      const px = widths[col - 1]!;
-      resizing = { col, startX: mouse.clientX, startPx: px, px };
+      const axis = grip.dataset.resizeRow ? "rows" : "columns";
+      const index = Number(grip.dataset.resizeRow ?? grip.dataset.resize);
+      const px = axes[axis].size(index);
+      resizing = { axis, index, start: axis === "rows" ? mouse.clientY : mouse.clientX, startPx: px, px };
       return;
     }
     const header = headerFromEvent(event);
@@ -1112,24 +1322,51 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     openCellMenu(box ? box.left : clientX, box ? box.bottom : clientY);
   });
 
-  /** Follow a column border being dragged. */
+  /** Follow a column or row border being dragged. */
   const dragResize = (event: MouseEvent) => {
     if (!resizing) return;
-    const { col, startX, startPx } = resizing;
-    resizing.px = Math.min(Math.max(startPx + Math.round(event.clientX - startX), MIN_COLUMN_PX), MAX_COLUMN_PX);
-    widths[col - 1] = resizing.px;
-    (colgroup.children[col] as HTMLElement).style.width = `${resizing.px}px`;
-    table.style.width = tableWidth();
+    const { axis, index, start, startPx } = resizing;
+    const [low, high] = axis === "rows" ? [MIN_ROW_PX, MAX_ROW_PX] : [MIN_COLUMN_PX, MAX_COLUMN_PX];
+    const px = Math.min(Math.max(startPx + Math.round((axis === "rows" ? event.clientY : event.clientX) - start), low), high);
+    if (px === resizing.px) return;
+    resizing.px = px;
+    axes = { ...axes, [axis]: axes[axis].resized(index, px) };
+    if (index <= frozen[axis]) {
+      // The frozen cells after this one move along.
+      buildHeader();
+      renderRows(true);
+      refreshMarks();
+    } else if (axis === "rows") {
+      const tr = body.querySelector<HTMLElement>(`tr[data-row="${index}"]`);
+      if (tr) setRowPx(tr, px);
+    } else {
+      colgroup.querySelector<HTMLElement>(`[data-col="${index}"]`)!.style.width = `${px}px`;
+      table.style.width = tableWidth();
+    }
   };
   const stopDrag = () => {
     dragging = null;
     if (!resizing) return;
-    const { col, startPx, px } = resizing;
+    const { axis, index, startPx, px } = resizing;
     resizing = null;
     if (px === startPx) return;
-    const operations = columnWidthOperations(sheetIndex, col, px, selection);
+    const resize = axis === "rows" ? rowHeightOperations : columnWidthOperations;
+    const operations = resize(sheetIndex, index, px, selection);
     void run(() => ctx.api.edit(doc.id, operations));
   };
+  /** Frozen panes may start or stop fitting when the window is resized. */
+  const onResize = () => {
+    if (sheets.length === 0) return;
+    const held = heldPanes();
+    if (held.rows !== frozen.rows || held.columns !== frozen.columns) {
+      computeLayout();
+      buildHeader();
+      updateControls();
+    }
+    renderRows(true);
+    refreshMarks();
+  };
+  window.addEventListener("resize", onResize);
   window.addEventListener("mousemove", dragResize);
   window.addEventListener("mouseup", stopDrag);
 
@@ -1160,24 +1397,26 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
       return;
     }
     const mod = key.ctrlKey || key.metaKey;
-    const page = Math.max(1, Math.floor(viewportHeight() / ROW_HEIGHT) - 1);
+    const page = Math.max(1, Math.floor((viewportHeight() - axes.rows.offset(frozen.rows + 1)) / ROW_HEIGHT) - 1);
     const move = (dRow: number, dCol: number, extend = key.shiftKey) =>
-      setSelection(moveOverMerges(selection, dRow, dCol, extend, MAX_ROW, MAX_GRID_COLUMNS, merges));
+      setSelection(moveOverMerges(selection, dRow, dCol, extend, MAX_ROW, MAX_GRID_COLUMNS, merges, axes));
     let handled = true;
     if (mod && !key.shiftKey && key.key.toLowerCase() === "z") undo();
     else if (mod && (key.key.toLowerCase() === "y" || (key.shiftKey && key.key.toLowerCase() === "z"))) redo();
     else if (mod && !key.shiftKey && key.key.toLowerCase() === "a") selectUsed();
     else if (mod && !key.shiftKey && key.key.toLowerCase() === "b") toggleStyle("bold");
     else if (mod && !key.shiftKey && key.key.toLowerCase() === "i") toggleStyle("italic");
-    else if (mod && key.key === "Home") setSelection(selectCell({ row: 1, col: 1 }));
+    else if (mod && key.key === "Home") setSelection(selectCell({ row: axes.rows.first(), col: axes.columns.first() }));
     else if (key.key === "ArrowUp") move(-1, 0);
     else if (key.key === "ArrowDown") move(1, 0);
     else if (key.key === "ArrowLeft") move(0, -1);
     else if (key.key === "ArrowRight") move(0, 1);
     else if (key.key === "PageUp") move(-page, 0);
     else if (key.key === "PageDown") move(page, 0);
-    else if (key.key === "Home") setSelection({ anchor: key.shiftKey ? selection.anchor : { row: selection.focus.row, col: 1 }, focus: { row: selection.focus.row, col: 1 } });
-    else if (key.key === "Tab") move(0, key.shiftKey ? -1 : 1, false);
+    else if (key.key === "Home") {
+      const focus = { row: selection.focus.row, col: axes.columns.first() };
+      setSelection({ anchor: key.shiftKey ? selection.anchor : focus, focus });
+    } else if (key.key === "Tab") move(0, key.shiftKey ? -1 : 1, false);
     else if (key.key === "Enter") move(key.shiftKey ? -1 : 1, 0, false);
     else if (key.key === "F2") startEdit("edit");
     else if (key.key === "Delete" || key.key === "Backspace") clearSelection();
@@ -1216,6 +1455,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     if (frame) cancelAnimationFrame(frame);
     window.removeEventListener("mousemove", dragResize);
     window.removeEventListener("mouseup", stopDrag);
+    window.removeEventListener("resize", onResize);
     document.removeEventListener("mousedown", closeMenuOutside);
   };
 }

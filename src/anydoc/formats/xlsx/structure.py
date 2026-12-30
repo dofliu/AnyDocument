@@ -38,6 +38,7 @@ from openpyxl.worksheet.views import Selection
 from openpyxl.worksheet.worksheet import Worksheet
 
 from anydoc.formats.xlsx.data import clear_auto_filter
+from anydoc.formats.xlsx.style import freeze_panes, frozen_counts
 
 Axis = Literal["row", "col"]
 MAX_ROW = 1_048_576
@@ -614,10 +615,7 @@ def _shift_column_dimensions(ws: Worksheet, shift: Shift) -> None:
 
 def _shift_freeze(ws: Worksheet, shift: Shift) -> None:
     """Keep the same rows/columns frozen (inserting among them freezes the new ones too)."""
-    pane = ws.sheet_view.pane
-    if pane is None or pane.state == "split":
-        return
-    rows, cols = int(pane.ySplit or 0), int(pane.xSplit or 0)
+    rows, cols = frozen_counts(ws)
     count = rows if shift.axis == "row" else cols
     if count < shift.at:
         return
@@ -626,7 +624,7 @@ def _shift_freeze(ws: Worksheet, shift: Shift) -> None:
     new = min(span[1], shift.limit - 1) if span else 0
     rows, cols = (new, cols) if shift.axis == "row" else (rows, new)
     ws.sheet_view.selection = [Selection(activeCell="A1", sqref="A1")]
-    ws.freeze_panes = f"{get_column_letter(cols + 1)}{rows + 1}"
+    freeze_panes(ws, f"{get_column_letter(cols + 1)}{rows + 1}")
 
 
 def _shift_print(ws: Any, shift: Shift) -> None:

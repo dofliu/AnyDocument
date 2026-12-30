@@ -270,3 +270,123 @@ test("shows why the server refuses to insert a column", async ({ page }) => {
   await expect(cell(page, 1, 1)).toHaveText("品名");
   await expect(page.getByTestId("spreadsheet")).toHaveAttribute("data-version", "1");
 });
+
+test("shows and changes row heights, hidden rows and columns, and frozen panes", async ({ page }) => {
+  const lines = Array.from({ length: 200 }, (_, i) => `品項${i + 1},${i + 1},註${i + 1}`);
+  const id = await upload(page, `品名,數量,備註\n${lines.join("\n")}\n`, "xlsx");
+  const setup = await page.request.post(`/api/docs/${id}/edit`, {
+    data: { operations: [5, 40].map((row) => ({ op: "set_row_height", params: { row, height: 45 } })) },
+  });
+  expect(setup.ok()).toBe(true);
+  await page.goto(`/#/docs/${id}`);
+  const view = page.getByTestId("spreadsheet");
+  const grid = page.getByTestId("sheet-grid");
+  const done = async (version: number) => {
+    await expect(view).toHaveAttribute("data-version", String(version));
+    await expect(view).toHaveAttribute("aria-busy", "false");
+  };
+  /** Position of a cell; retried because scrolling replaces the rendered rows. */
+  const box = async (row: number, col: number) => {
+    let found: Awaited<ReturnType<ReturnType<typeof cell>["boundingBox"]>> = null;
+    await expect(async () => {
+      found = await cell(page, row, col).boundingBox();
+      expect(found).not.toBeNull();
+    }).toPass();
+    return found!;
+  };
+  const rowHead = (row: number) => page.locator(`tr[data-row="${row}"] th.row-head`);
+  const layout = async () => {
+    const body = (await (await page.request.get(`/api/docs/${id}/sheets`)).json()) as { sheets: Record<string, unknown>[] };
+    return body.sheets[0]!;
+  };
+  await expect(cell(page, 5, 1)).toHaveText("品項4");
+  expect((await box(5, 1)).height).toBeCloseTo(72, 0);
+
+  // The rendered rows are exactly where the layout puts them, also after scrolling.
+  const drift = () =>
+    grid.evaluate((el) => {
+      const table = el.querySelector("table")!;
+      return el.scrollHeight - table.offsetHeight;
+    });
+  const height = await grid.evaluate((el) => el.scrollHeight);
+  await grid.evaluate((el) => el.scrollTo(0, 2000));
+  await expect(cell(page, 90, 1)).toHaveCount(1);
+  expect(await grid.evaluate((el) => el.scrollHeight)).toBe(height);
+  expect(await drift()).toBeLessThanOrEqual(0);
+  await grid.evaluate((el) => el.scrollTo(0, 0));
+
+  // Freeze the header row and the first column, then scroll both ways.
+  await cell(page, 2, 2).click();
+  await page.getByTestId("sheet-freeze").click();
+  await page.getByTestId("freeze-menu-here").click();
+  await done(2);
+  expect((await layout()).freeze_panes).toBe("B2");
+  await page.setViewportSize({ width: 700, height: 600 });
+  const [corner, header] = [await box(1, 1), await box(1, 2)];
+  await grid.evaluate((el) => el.scrollTo(150, 1500));
+  await expect(cell(page, 70, 1)).toHaveCount(1);
+  const scrolled = await box(1, 1);
+  expect(scrolled.y).toBeCloseTo(corner.y, 0);
+  expect((await box(70, 1)).x).toBeCloseTo(scrolled.x, 0);
+  expect((await box(1, 2)).y).toBeCloseTo(header.y, 0);
+  expect((await box(1, 2)).x).toBeLessThan(header.x);
+  // The frozen cell covers what scrolls beneath it.
+  const onTop = await page.evaluate(([x, y]) => document.elementFromPoint(x!, y!)?.textContent, [scrolled.x + 10, scrolled.y + 10]);
+  expect(onTop).toBe("品名");
+  // Moving up from a visible row scrolls it clear of the frozen row.
+  await page.getByTestId("sheet-name-box").fill("B30");
+  await page.getByTestId("sheet-name-box").press("Enter");
+  const target = await box(30, 2);
+  expect(target.y).toBeGreaterThanOrEqual(scrolled.y + scrolled.height - 1);
+  expect(target.x).toBeGreaterThanOrEqual(scrolled.x + scrolled.width - 1);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.getByTestId("sheet-grid").press("Control+Home");
+  await grid.evaluate((el) => el.scrollTo(0, 0));
+
+  // Hide rows 3 to 4; arrow keys skip them, and the neighbour brings them back.
+  await rowHead(3).click({ position: { x: 20, y: 8 } });
+  await rowHead(4).click({ modifiers: ["Shift"], position: { x: 20, y: 8 } });
+  await rowHead(4).click({ button: "right", position: { x: 20, y: 8 } });
+  await page.getByTestId("cell-menu-hide-rows").click();
+  await done(3);
+  expect((await layout()).hidden_rows).toEqual([3, 4]);
+  await expect(rowHead(3)).toHaveCount(0);
+  const [two, five] = [await box(2, 1), await box(5, 1)];
+  expect(five.y).toBeCloseTo(two.y + two.height, 0);
+  await cell(page, 2, 2).click();
+  await page.keyboard.press("ArrowDown");
+  await expect(view).toHaveAttribute("data-active", "B5");
+  await rowHead(5).click({ button: "right", position: { x: 20, y: 8 } });
+  await page.getByTestId("cell-menu-unhide-rows").click();
+  await done(4);
+  await expect(cell(page, 3, 1)).toHaveText("品項2");
+  expect((await layout()).hidden_rows).toEqual([]);
+
+  // Hide and show column B.
+  await page.locator('thead th[data-col="2"]').click({ button: "right" });
+  await page.getByTestId("cell-menu-hide-cols").click();
+  await done(5);
+  await expect(page.locator('thead th[data-col="2"]')).toHaveCount(0);
+  await page.locator('thead th[data-col="3"]').click({ button: "right" });
+  await page.getByTestId("cell-menu-unhide-cols").click();
+  await done(6);
+  await expect(cell(page, 2, 2)).toHaveText("1");
+
+  // Drag the lower border of row 6 down by 36 px.
+  const before = await box(6, 1);
+  const head = (await rowHead(6).boundingBox())!;
+  await page.mouse.move(head.x + 20, head.y + head.height - 2);
+  await page.mouse.down();
+  await page.mouse.move(head.x + 20, head.y + head.height + 34, { steps: 4 });
+  await page.mouse.up();
+  await done(7);
+  expect((await box(6, 1)).height).toBeCloseTo(before.height + 36, 0);
+  await page.getByTestId("sheet-undo").click();
+  await done(6);
+  expect((await box(6, 1)).height).toBeCloseTo(before.height, 0);
+
+  await page.getByTestId("sheet-freeze").click();
+  await page.getByTestId("freeze-menu-none").click();
+  await done(8);
+  expect((await layout()).freeze_panes).toBeNull();
+});

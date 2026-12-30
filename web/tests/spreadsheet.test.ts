@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mountApp, type MountedApp } from "../src/app";
 import { ApiKeyStore } from "../src/config";
-import { cellName, columnIndex, inRange, intersects, parseCellName, parseRange, parseSelection, rangeOf } from "../src/spreadsheet-model";
+import { cellName, columnIndex, columnLetter, inRange, intersects, parseCellName, parseRange, parseSelection, rangeOf } from "../src/spreadsheet-model";
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -17,6 +17,10 @@ interface FakeSheet {
   styles?: Map<string, Record<string, unknown>>;
   widths?: Record<string, number>;
   merged?: string[];
+  heights?: Record<number, number>;
+  hiddenRows?: number[];
+  hiddenColumns?: string[];
+  freeze?: string | null;
 }
 
 /** A fake API holding sheets of cells and a version history like the real server. */
@@ -39,7 +43,7 @@ class FakeServer {
   }
 
   private snapshot(): FakeSheet[] {
-    return this.sheets.map((s) => ({ ...s, cells: new Map(s.cells), styles: new Map(s.styles), widths: { ...s.widths }, merged: [...(s.merged ?? [])] }));
+    return this.sheets.map((s) => ({ ...s, cells: new Map(s.cells), styles: new Map(s.styles), widths: { ...s.widths }, heights: { ...s.heights }, merged: [...(s.merged ?? [])] }));
   }
 
   private result(ops: string[]): Response {
@@ -96,6 +100,18 @@ class FakeServer {
     else if (op.op === "set_number_format") style({ number_format: op.params.format });
     else if (op.op === "set_column_width") {
       sheet.widths = { ...sheet.widths, [op.params.column as string]: op.params.width as number };
+    } else if (op.op === "set_row_height") {
+      sheet.heights = { ...sheet.heights, [op.params.row as number]: op.params.height as number };
+    } else if (op.op === "freeze_panes") sheet.freeze = op.params.cell as string | null;
+    else if (op.op === "set_hidden") {
+      const { rows, cols, hidden } = op.params as { rows?: number[]; cols?: string[]; hidden: boolean };
+      const toggle = <T>(old: T[], from: number, to: number, name: (i: number) => T): T[] => {
+        const span = Array.from({ length: to - from + 1 }, (_, i) => name(from + i));
+        const rest = old.filter((x) => !span.includes(x));
+        return hidden ? [...rest, ...span] : rest;
+      };
+      if (rows) sheet.hiddenRows = toggle(sheet.hiddenRows ?? [], rows[0]!, rows[1]!, (i) => i);
+      if (cols) sheet.hiddenColumns = toggle(sheet.hiddenColumns ?? [], columnIndex(cols[0]!)!, columnIndex(cols[1]!)!, columnLetter);
     } else if (op.op === "set_cell") {
       const value = op.params.value as Value;
       if (value === null) sheet.cells.delete(op.params.cell as string);
@@ -183,6 +199,10 @@ class FakeServer {
             rows,
             columns,
             merged: s.merged ?? [],
+            row_heights: s.heights ?? {},
+            hidden_rows: s.hiddenRows ?? [],
+            hidden_columns: s.hiddenColumns ?? [],
+            freeze_panes: s.freeze ?? null,
             column_widths: { ...(index === 0 ? { A: 20 } : {}), ...s.widths },
           };
         }),
@@ -1023,7 +1043,7 @@ describe("inserting, deleting and merging", () => {
     await ready();
     mouse(rowHead(2), "contextmenu", { button: 2 });
     expect(view().dataset.selection).toBe("2:2");
-    expect(menuText()).toEqual(["在上方插入 1 列", "刪除 1 列"]);
+    expect(menuText()).toEqual(["在上方插入 1 列", "刪除 1 列", "隱藏 1 列"]);
     tid("cell-menu-insert-rows").click();
     await idle(1);
     expect(server.edits[0]).toEqual([{ op: "insert_rows", params: { sheet: 0, at: 2, amount: 1 } }]);
@@ -1035,7 +1055,7 @@ describe("inserting, deleting and merging", () => {
     mouse(rowHead(2), "mousedown", { shiftKey: true });
     mouse(rowHead(2), "contextmenu", { button: 2 });
     expect(view().dataset.selection).toBe("1:2");
-    expect(menuText()).toEqual(["在上方插入 2 列", "刪除 2 列"]);
+    expect(menuText()).toEqual(["在上方插入 2 列", "刪除 2 列", "隱藏 2 列"]);
     tid("cell-menu-delete-rows").click();
     await idle(2);
     expect(server.edits[1]).toEqual([{ op: "delete_rows", params: { sheet: 0, at: 1, amount: 2 } }]);
@@ -1051,7 +1071,7 @@ describe("inserting, deleting and merging", () => {
     mouse(head(1), "mousedown");
     mouse(head(2), "contextmenu", { button: 2 });
     expect(view().dataset.selection).toBe("B:B");
-    expect(menuText()).toEqual(["在左側插入 1 欄", "刪除 1 欄"]);
+    expect(menuText()).toEqual(["在左側插入 1 欄", "刪除 1 欄", "隱藏 1 欄"]);
     tid("cell-menu-insert-cols").click();
     await idle(1);
     expect(server.edits[0]).toEqual([{ op: "insert_cols", params: { sheet: 0, at: "B", amount: 1 } }]);
@@ -1182,5 +1202,246 @@ describe("inserting, deleting and merging", () => {
     expect(td("A5").textContent).toBe("高");
     expect(td("A5").parentElement!.dataset.row).not.toBe("5");
     expect(missing("A251")).toBe(true);
+  });
+});
+
+describe("row heights, hidden rows and columns, frozen panes", () => {
+  const colHead = (col: number) => root.querySelector<HTMLElement>(`thead th[data-col="${col}"]`)!;
+  const shownRows = () => [...root.querySelectorAll<HTMLElement>("th.row-head")].slice(0, 5).map((th) => th.textContent);
+  const shownColumns = () => [...root.querySelectorAll<HTMLElement>("thead th[data-col]")].slice(0, 4).map((th) => th.textContent);
+  const tr = (row: number) => root.querySelector<HTMLElement>(`tr[data-row="${row}"]`)!;
+  const goTo = (name: string) => {
+    tid<HTMLInputElement>("sheet-name-box").value = name;
+    key(tid("sheet-name-box"), "Enter");
+  };
+  const withLayout = (layout: Partial<FakeSheet>) => {
+    const sheets = defaultSheets();
+    Object.assign(sheets[0]!, layout);
+    return sheets;
+  };
+
+  it("leaves out hidden rows and columns, marks their neighbours and skips them", async () => {
+    await mount("xlsx", withLayout({ hiddenRows: [1, 4, 5], hiddenColumns: ["A", "C"], heights: { 3: 30, 6: 0 } }));
+    await ready();
+    expect(shownRows()).toEqual(["2", "3", "7", "8", "9"]);
+    expect(shownColumns()).toEqual(["B", "D", "E", "F"]);
+    expect(tr(3).style.height).toBe("48px");
+    expect(view().dataset.active).toBe("B2"); // the first visible cell
+    expect(rowHead(2).classList.contains("after-hidden")).toBe(true);
+    expect(rowHead(3).classList.contains("before-hidden")).toBe(true);
+    expect(colHead(2).className).toContain("before-hidden");
+    expect(rowHead(8).className).toBe("row-head");
+    key(grid(), "ArrowDown");
+    key(grid(), "ArrowDown");
+    key(grid(), "ArrowRight");
+    expect(view().dataset.active).toBe("D7");
+    key(grid(), "ArrowUp", { shiftKey: true });
+    expect(view().dataset.selection).toBe("D3:D7");
+    key(grid(), "Home", { ctrlKey: true });
+    expect(view().dataset.active).toBe("B2");
+    key(grid(), "ArrowRight");
+    key(grid(), "Home");
+    expect(view().dataset.active).toBe("B2");
+  });
+
+  it("hides and unhides rows and columns from the header menus", async () => {
+    await mount();
+    await ready();
+    mouse(rowHead(2), "mousedown");
+    mouse(rowHead(3), "mousedown", { shiftKey: true });
+    up();
+    mouse(rowHead(3), "contextmenu", { button: 2 });
+    tid("cell-menu-hide-rows").click();
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "set_hidden", params: { sheet: 0, rows: [2, 3], hidden: true } }]);
+    expect(shownRows()).toEqual(["1", "4", "5", "6", "7"]);
+    expect(view().dataset.selection).toBe("4:4");
+    expect(tid("sheet-undo").title).toBe("復原：隱藏/取消隱藏");
+
+    mouse(rowHead(4), "contextmenu", { button: 2 });
+    expect(tid("cell-menu-unhide-rows").textContent).toBe("取消隱藏 2 列");
+    tid("cell-menu-unhide-rows").click();
+    await idle(2);
+    expect(server.edits[1]).toEqual([{ op: "set_hidden", params: { sheet: 0, rows: [2, 3], hidden: false } }]);
+    expect(shownRows()).toEqual(["1", "2", "3", "4", "5"]);
+    mouse(rowHead(4), "contextmenu", { button: 2 });
+    expect(root.querySelector('[data-testid="cell-menu-unhide-rows"]')).toBeNull();
+
+    mouse(colHead(1), "contextmenu", { button: 2 });
+    tid("cell-menu-hide-cols").click();
+    await idle(3);
+    expect(server.edits[2]).toEqual([{ op: "set_hidden", params: { sheet: 0, cols: ["A", "A"], hidden: true } }]);
+    expect(shownColumns()).toEqual(["B", "C", "D", "E"]);
+    expect(view().dataset.selection).toBe("B:B");
+    // Also offered on a cell next to the hidden column.
+    mouse(td("B2"), "contextmenu", { button: 2 });
+    tid("cell-menu-unhide-cols").click();
+    await idle(4);
+    expect(shownColumns()[0]).toBe("A");
+  });
+
+  it("does not hide everything or too many rows at once", async () => {
+    await mount();
+    await ready();
+    const disabled = (id: string) => tid<HTMLButtonElement>(id).disabled;
+    goTo("A:IV");
+    mouse(grid(), "contextmenu");
+    expect(disabled("cell-menu-hide-cols")).toBe(true);
+    goTo("1:10001");
+    mouse(grid(), "contextmenu");
+    expect(disabled("cell-menu-hide-rows")).toBe(true);
+    goTo("2:10001");
+    mouse(grid(), "contextmenu");
+    expect(disabled("cell-menu-hide-rows")).toBe(false);
+  });
+
+  it("selects the row before when the last visible ones are hidden", async () => {
+    await mount("xlsx", withLayout({ hiddenColumns: Array.from({ length: 253 }, (_, i) => columnLetter(i + 4)) }));
+    await ready();
+    mouse(colHead(3), "contextmenu", { button: 2 });
+    tid("cell-menu-hide-cols").click();
+    await idle(1);
+    expect(shownColumns()).toEqual(["A", "B"]);
+    expect(view().dataset.selection).toBe("B:B");
+  });
+
+  it("edits a hidden cell reached through the name box in the formula bar", async () => {
+    await mount("xlsx", withLayout({ hiddenRows: [2] }));
+    await ready();
+    goTo("B2");
+    expect(view().dataset.active).toBe("B2");
+    const bar = tid<HTMLInputElement>("sheet-formula");
+    expect(bar.value).toBe("4");
+    key(grid(), "8");
+    expect(document.activeElement).toBe(bar);
+    expect(bar.value).toBe("8");
+    expect(view().dataset.editing).toBeUndefined();
+    key(bar, "Enter");
+    await idle(1);
+    expect(server.sheets[0]!.cells.get("B2")).toBe(8);
+    expect(view().dataset.active).toBe("B3");
+  });
+
+  it("resizes rows by dragging the header border", async () => {
+    await mount("xlsx", withLayout({ freeze: "A2" }));
+    await ready();
+    const grip = (row: number) => root.querySelector<HTMLElement>(`[data-resize-row="${row}"]`)!;
+    const move = (y: number) => window.dispatchEvent(new MouseEvent("mousemove", { clientY: y }));
+    mouse(grip(3), "mousedown", { clientY: 100 });
+    move(124);
+    expect(tr(3).style.height).toBe("48px");
+    up();
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "set_row_height", params: { sheet: 0, row: 3, height: 30 } }]);
+    expect(tr(3).style.height).toBe("48px");
+    expect(tid("sheet-undo").title).toBe("復原：調整列高");
+    mouse(rowHead(4), "mousedown");
+    mouse(rowHead(5), "mousedown", { shiftKey: true });
+    up();
+    mouse(grip(5), "mousedown", { clientY: 100 });
+    move(-900);
+    expect(tr(5).style.height).toBe("4px");
+    up();
+    await idle(2);
+    expect(server.edits[1]!.map((o) => [o.params.row, o.params.height])).toEqual([[4, 2.5], [5, 2.5]]);
+    // A frozen row is redrawn while it is dragged.
+    mouse(grip(1), "mousedown", { clientY: 100 });
+    move(110);
+    expect(tr(1).style.height).toBe("34px");
+    move(100);
+    up();
+    expect(server.edits).toHaveLength(2);
+  });
+
+  it("freezes at the selection, the first row or column, and unfreezes", async () => {
+    await mount();
+    await ready();
+    const open = () => {
+      btn("sheet-freeze").click();
+      return tid("freeze-menu");
+    };
+    open();
+    expect(btn("freeze-menu-here").disabled).toBe(true);
+    expect(btn("freeze-menu-none").disabled).toBe(true);
+    key(tid("freeze-menu"), "Escape");
+    expect(document.activeElement).toBe(btn("sheet-freeze"));
+    mouse(td("B3"), "mousedown");
+    up();
+    open();
+    expect(btn("freeze-menu-here").textContent).toBe("凍結前 2 列與前 1 欄");
+    btn("freeze-menu-here").click();
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "freeze_panes", params: { sheet: 0, cell: "B3" } }]);
+    expect(view().dataset.frozen).toBe("B3");
+    expect(tid("sheet-status").textContent).toContain("凍結前 2 列與前 1 欄");
+    expect(td("A1").className).toContain("frozen-row");
+    expect(td("A1").className).toContain("frozen-col");
+    expect(td("A3").classList.contains("frozen-row")).toBe(false);
+    expect([td("B2").style.top, td("A9").style.left]).toEqual(["48px", "52px"]);
+    expect(td("B2").classList.contains("frozen-bottom")).toBe(true);
+    expect(td("A9").classList.contains("frozen-right")).toBe(true);
+
+    // Frozen rows stay rendered when scrolled; moving below them scrolls clear of them.
+    grid().scrollTop = 24 * 60;
+    grid().dispatchEvent(new Event("scroll"));
+    await vi.waitFor(() => expect(root.querySelector('tr[data-row="70"]')).not.toBeNull());
+    expect(td("B2").textContent).toBe("4");
+    expect(root.querySelector('tr[data-row="3"]')).toBeNull();
+    goTo("C1");
+    expect(grid().scrollTop).toBe(24 * 60);
+    goTo("C3");
+    expect(grid().scrollTop).toBe(0);
+
+    open();
+    btn("freeze-menu-row").click();
+    await idle(2);
+    open();
+    btn("freeze-menu-col").click();
+    await idle(3);
+    expect(server.edits.slice(1).map((e) => e[0]!.params.cell)).toEqual(["A2", "B1"]);
+    open();
+    btn("freeze-menu-none").click();
+    await idle(4);
+    expect(server.edits[3]).toEqual([{ op: "freeze_panes", params: { sheet: 0, cell: null } }]);
+    expect(root.querySelector(".frozen-row, .frozen-col")).toBeNull();
+  });
+
+  it("does not hold panes that leave nothing to scroll, until the window has room", async () => {
+    await mount("xlsx", withLayout({ freeze: "B31" }));
+    await ready();
+    expect(root.querySelector(".frozen-row")).toBeNull();
+    expect(td("A1").classList.contains("frozen-col")).toBe(true);
+    expect(tid("sheet-status").textContent).toContain("未全部固定");
+    Object.defineProperty(grid(), "clientHeight", { value: 1200, configurable: true });
+    window.dispatchEvent(new Event("resize"));
+    expect(td("A30").classList.contains("frozen-row")).toBe(true);
+    expect(tid("sheet-status").textContent).not.toContain("未全部固定");
+  });
+
+  it("draws a merge cut by frozen panes in pieces and edits it in the first", async () => {
+    await mount("xlsx", withLayout({ freeze: "B2", merged: ["A1:C2"] }));
+    await vi.waitFor(() => expect(td("A1").textContent).toBe("名稱"));
+    const pieces = [...root.querySelectorAll<HTMLTableCellElement>('td[data-row="1"][data-col="1"]')];
+    expect(pieces.map((el) => [el.rowSpan, el.colSpan])).toEqual([[1, 1], [1, 2], [1, 1], [1, 2]]);
+    const text = pieces.map((el) => el.querySelector<HTMLElement>(".merge-text")!);
+    // Column A is 145 px wide, row 1 is 24 px high.
+    expect(text.map((el) => [el.style.left, el.style.top])).toEqual([["0px", "0px"], ["-145px", "0px"], ["0px", "-24px"], ["-145px", "-24px"]]);
+    expect(text[0]!.style.width).toBe(`${145 + 64 * 2 - 1}px`);
+    expect(pieces.every((el) => el.classList.contains("active"))).toBe(true);
+    key(grid(), "F2");
+    expect(root.querySelectorAll(".cell-editor")).toHaveLength(1);
+    expect(td("A1").contains(tid("sheet-editor"))).toBe(true);
+    key(tid("sheet-editor"), "Escape");
+    expect(td("A1").textContent).toBe("名稱");
+  });
+
+  it("shows the layout of read-only formats without tools to change it", async () => {
+    await mount("xls", withLayout({ freeze: "A2", hiddenRows: [2] }));
+    await ready();
+    expect(td("A1").classList.contains("frozen-row")).toBe(true);
+    expect(shownRows().slice(0, 2)).toEqual(["1", "3"]);
+    expect(root.querySelector("[data-resize-row]")).toBeNull();
+    btn("sheet-freeze").click();
+    expect(root.querySelector('[data-testid="freeze-menu"]')).toBeNull();
   });
 });

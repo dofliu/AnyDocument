@@ -12,6 +12,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
 from openpyxl.worksheet.dimensions import ColumnDimension
+from openpyxl.worksheet.views import Selection
 from openpyxl.worksheet.worksheet import Worksheet
 
 NUMBER_FORMATS: dict[str, str] = {
@@ -49,6 +50,9 @@ BORDER_STYLES = frozenset(
 )
 MAX_EXPANDED_COLUMN = 256
 """Shared column widths are reported per column up to here (or the last used column)."""
+DEFAULT_COLUMN_WIDTH = 9.140625
+"""File width of a column without one: 8.43 characters plus padding (64 px)."""
+_MAX_ROW, _MAX_COLUMN = 1_048_576, 16_384
 _SIDES = ("left", "right", "top", "bottom")
 _HALIGN = frozenset({"general", "left", "center", "right", "fill", "justify", "centerContinuous"})
 _VALIGN = frozenset({"top", "center", "bottom", "justify", "distributed"})
@@ -304,15 +308,103 @@ def auto_fit_columns(
     return widths
 
 
+def frozen_counts(ws: Worksheet) -> tuple[int, int]:
+    """Return how many leading rows and columns are frozen (``(0, 0)`` when none are).
+
+    The pane's ``topLeftCell`` alone does not tell: it is the first cell *shown* below the
+    split, which moves when the file is saved while scrolled. The split counts the visible
+    rows/columns, so hidden ones in between are added as far as ``topLeftCell`` allows.
+    """
+    pane = ws.sheet_view.pane
+    if pane is None or pane.state == "split":
+        return 0, 0
+    rows, cols = int(pane.ySplit or 0), int(pane.xSplit or 0)
+    shown_col, shown_row = 1, 1
+    if pane.topLeftCell:
+        letters, shown_row = coordinate_from_string(pane.topLeftCell)
+        shown_col = column_index_from_string(letters)
+    if rows:
+        hidden = {k for k, d in ws.row_dimensions.items() if d.hidden}
+        rows = _frozen_end(rows, shown_row - 1, hidden)
+    if cols:
+        spans = [_column_span(k, d) for k, d in ws.column_dimensions.items() if d.hidden]
+        cols = _frozen_end(cols, shown_col - 1, {c for lo, hi in spans for c in range(lo, hi + 1)})
+    return min(rows, _MAX_ROW - 1), min(cols, _MAX_COLUMN - 1)
+
+
+def _frozen_end(visible: int, limit: int, hidden: set[int]) -> int:
+    """Last frozen index: ``visible`` plus the hidden ones among them, up to ``limit``."""
+    end = visible
+    seen = visible - sum(1 for h in hidden if h <= visible)
+    while end < limit and seen < visible:
+        end += 1
+        seen += end not in hidden
+    return end
+
+
 def freeze_panes(ws: Worksheet, cell: str | None) -> None:
     """Freeze rows above and columns left of ``cell`` (``None``/``"A1"`` unfreezes)."""
-    if cell is None or cell.strip().upper() in ("A1", ""):
-        ws.freeze_panes = None
-        return
-    ref = cell.strip().upper().replace("$", "")
-    if not _REF.fullmatch(ref):
+    ref = (cell or "").strip().upper().replace("$", "")
+    if ref and not _REF.fullmatch(ref):
         raise ValueError(f"Invalid cell reference: {cell!r}")
-    ws.freeze_panes = ref
+    view = ws.sheet_view
+    # Start from a single selection: openpyxl adds one per pane on every call and keeps
+    # them (naming panes that no longer exist) when the panes are removed.
+    current = next((s for s in view.selection if s.activeCell), None)
+    active = (current.activeCell, current.sqref) if current else ("A1", "A1")
+    view.selection = [Selection(activeCell=active[0], sqref=active[1])]
+    # A scrolled view would freeze the rows it starts with instead of the first ones.
+    view.topLeftCell = None
+    ws.freeze_panes = None if ref in ("", "A1") else ref
+
+
+def _column_span(key: str, dim: ColumnDimension) -> tuple[int, int]:
+    first = dim.min or column_index_from_string(key)
+    return first, max(first, dim.max or first)
+
+
+def _split_columns(ws: Worksheet, index: int) -> None:
+    """Divide the shared column entry that covers both ``index - 1`` and ``index``."""
+    dims = ws.column_dimensions
+    for key, dim in list(dims.items()):
+        first, last = _column_span(key, dim)
+        if first < index <= last:
+            del dims[key]
+            for lo, hi in ((first, index - 1), (index, last)):
+                part = copy(dim)
+                part.index, part.min, part.max = get_column_letter(lo), lo, hi
+                dims[part.index] = part
+            return
+
+
+def _hide_columns(ws: Worksheet, first: int, last: int, hidden: bool) -> None:
+    """Hide or show columns ``first``..``last``, keeping their widths and shared entries."""
+    default = ws.sheet_format.defaultColWidth or DEFAULT_COLUMN_WIDTH
+    _split_columns(ws, first)
+    _split_columns(ws, last + 1)
+    dims = ws.column_dimensions
+    inside = sorted(
+        (span, dim)
+        for span, dim in ((_column_span(k, d), d) for k, d in dims.items())
+        if first <= span[0] <= last
+    )
+    free = first
+    gaps: list[tuple[int, int]] = []
+    for (lo, hi), dim in inside:
+        if free < lo:
+            gaps.append((free, lo - 1))
+        free = hi + 1
+        dim.hidden = hidden
+        if not hidden and dim.width == 0:
+            dim.width = default  # a zero width hides the column as well
+    if free <= last:
+        gaps.append((free, last))
+    if hidden:
+        for lo, hi in gaps:
+            letter = get_column_letter(lo)
+            dims[letter] = ColumnDimension(
+                ws, index=letter, width=default, hidden=True, min=lo, max=hi
+            )
 
 
 def set_hidden(
@@ -322,19 +414,28 @@ def set_hidden(
     cols: tuple[str, str] | None = None,
     hidden: bool = True,
 ) -> None:
-    """Hide/unhide a 1-based row span ``(first, last)`` and/or a column span ``("B", "D")``."""
+    """Hide/unhide a 1-based row span ``(first, last)`` and/or a column span ``("B", "D")``.
+
+    Sizes are kept; unhiding gives rows/columns of size zero the default size back.
+    """
     if rows is not None:
         first, last = rows
         if first < 1 or last < first:
             raise ValueError(f"Invalid row span: {rows}")
-        for r in range(first, last + 1):
-            ws.row_dimensions[r].hidden = hidden
+        if hidden:
+            for r in range(first, last + 1):
+                ws.row_dimensions[r].hidden = True
+        else:
+            for r, row in ws.row_dimensions.items():
+                if first <= r <= last:
+                    row.hidden = False
+                    if row.height == 0:
+                        row.height = None
     if cols is not None:
         c1, c2 = (column_index_from_string(c.upper()) for c in cols)
         if c2 < c1:
             raise ValueError(f"Invalid column span: {cols}")
-        for c in range(c1, c2 + 1):
-            _own_column(ws, c).hidden = hidden
+        _hide_columns(ws, c1, c2, hidden)
 
 
 def set_sheet_state(ws: Worksheet, state: str) -> None:
@@ -392,7 +493,11 @@ def _column_widths(ws: Worksheet) -> dict[str, float]:
 
 
 def describe_layout(ws: Worksheet) -> dict[str, Any]:
-    """Return widths, heights, hidden rows/columns, freeze pane and sheet state."""
+    """Return widths, heights, hidden rows/columns, freeze pane and sheet state.
+
+    ``freeze_panes`` is the first cell that is not frozen, or ``None``.
+    """
+    rows, cols = frozen_counts(ws)
     return {
         "column_widths": _column_widths(ws),
         "row_heights": {
@@ -405,7 +510,7 @@ def describe_layout(ws: Worksheet) -> dict[str, Any]:
             for c in _expand_cols(k, d.min, d.max)
         ),
         "hidden_rows": sorted(k for k, d in ws.row_dimensions.items() if d.hidden),
-        "freeze_panes": ws.freeze_panes,
+        "freeze_panes": f"{get_column_letter(cols + 1)}{rows + 1}" if rows or cols else None,
         "state": ws.sheet_state,
     }
 

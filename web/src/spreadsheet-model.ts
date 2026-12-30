@@ -7,6 +7,7 @@
  */
 
 import type { CellData, EditOperation, SheetInfo } from "./api";
+import { Axis } from "./spreadsheet-axis";
 
 /** Last row of a worksheet. */
 export const MAX_ROW = 1_048_576;
@@ -16,8 +17,13 @@ export const MAX_COLUMN = 16_384;
 export const MAX_GRID_COLUMNS = 256;
 /** Rows fetched by one `/cells` request. */
 export const BLOCK_ROWS = 100;
-/** Height (CSS px) of every grid row. */
+/** Height (CSS px) of a grid row without an explicit height (Excel's 15 points). */
 export const ROW_HEIGHT = 24;
+/** Lowest and highest row (CSS px; the highest is Excel's 409 points). */
+export const MIN_ROW_PX = 4;
+export const MAX_ROW_PX = 654;
+/** CSS px per point of row height: rows are drawn a little taller than in print to stay readable. */
+const PX_PER_POINT = ROW_HEIGHT / 15;
 /** Width (CSS px) of a column without an explicit width (Excel's 8.43 characters). */
 export const DEFAULT_COLUMN_PX = 64;
 /** Narrowest and widest column (CSS px). */
@@ -255,7 +261,7 @@ export function selectedRange(selection: SheetSelection, merges: readonly CellRa
   return selection.span ? range : expandToMerges(range, merges);
 }
 
-/** {@link moveSelection} that treats every merged range as one cell. */
+/** {@link moveSelection} that treats every merged range as one cell and, with `axes`, skips hidden rows/columns. */
 export function moveOverMerges(
   selection: SheetSelection,
   dRow: number,
@@ -264,20 +270,56 @@ export function moveOverMerges(
   rows: number,
   columns: number,
   merges: readonly CellRange[],
+  axes?: GridAxes,
 ): SheetSelection {
-  if (extend && selection.span) return moveSelection(selection, dRow, dCol, extend, rows, columns);
   const { row, col } = selection.focus;
-  const merge = mergeAt(merges, selection.focus);
-  if (merge) {
-    // Leave the merge from its edge in the direction of the move.
-    if (dRow > 0) dRow += merge.bottom - row;
-    else if (dRow < 0) dRow -= row - merge.top;
-    if (dCol > 0) dCol += merge.right - col;
-    else if (dCol < 0) dCol -= col - merge.left;
+  /** The distance to the item `delta` visible ones after `from`, seen from `origin`. */
+  const skip = (axis: Axis | undefined, origin: number, from: number, delta: number, limit: number) =>
+    axis && delta !== 0 ? axis.step(from, delta, limit) - origin : from - origin + delta;
+  if (extend && selection.span) {
+    return moveSelection(selection, skip(axes?.rows, row, row, dRow, rows), skip(axes?.columns, col, col, dCol, columns), extend, rows, columns);
   }
-  const next = moveSelection(selection, dRow, dCol, extend, rows, columns);
+  const merge = mergeAt(merges, selection.focus);
+  // Leave a merge from its edge in the direction of the move.
+  const fromRow = !merge || dRow === 0 ? row : dRow > 0 ? merge.bottom : merge.top;
+  const fromCol = !merge || dCol === 0 ? col : dCol > 0 ? merge.right : merge.left;
+  const next = moveSelection(
+    selection,
+    skip(axes?.rows, row, fromRow, dRow, rows),
+    skip(axes?.columns, col, fromCol, dCol, columns),
+    extend,
+    rows,
+    columns,
+  );
   const focus = anchorCell(merges, next.focus);
   return extend ? { anchor: next.anchor, focus } : selectCell(focus);
+}
+
+/** Rows and columns of the grid with their sizes. */
+export interface GridAxes {
+  rows: Axis;
+  columns: Axis;
+}
+
+/** The row and column geometry of a sheet; hidden ones and those of size zero take no space. */
+export function gridAxes(sheet: Partial<Pick<SheetInfo, "column_widths" | "row_heights" | "hidden_rows" | "hidden_columns">> | undefined): GridAxes {
+  const rows = new Map<number, number>();
+  for (const [row, height] of Object.entries(sheet?.row_heights ?? {})) rows.set(Number(row), rowPx(height));
+  for (const row of sheet?.hidden_rows ?? []) rows.set(row, 0);
+  const columns = new Map<number, number>();
+  const put = (letter: string, px: number) => {
+    const index = columnIndex(letter);
+    if (index !== null) columns.set(index, px);
+  };
+  for (const [letter, width] of Object.entries(sheet?.column_widths ?? {})) put(letter, width === 0 ? 0 : columnPx(width));
+  for (const letter of sheet?.hidden_columns ?? []) put(letter, 0);
+  return { rows: new Axis(MAX_ROW, ROW_HEIGHT, rows), columns: new Axis(MAX_COLUMN, DEFAULT_COLUMN_PX, columns) };
+}
+
+/** Number of frozen leading rows and columns of a sheet. */
+export function frozenCounts(sheet: Pick<SheetInfo, "freeze_panes"> | undefined): { rows: number; columns: number } {
+  const cell = parseCellName(sheet?.freeze_panes ?? "");
+  return cell ? { rows: cell.row - 1, columns: cell.col - 1 } : { rows: 0, columns: 0 };
 }
 
 /** A merged range as drawn in the rendered part of the grid. */
@@ -286,38 +328,75 @@ export interface MergeSpan {
   anchor: CellPos;
   rowSpan: number;
   colSpan: number;
+  /** Set when frozen panes cut the merge: first row and column of this piece. */
+  piece?: CellPos;
 }
 
 /**
- * How merges appear in rendered rows `first`..`last` and `columns` columns, keyed by
- * {@link cellName}: a {@link MergeSpan} for the cell that draws the merge (its first
- * rendered row) and null for the cells it covers.
+ * How merges appear in the rendered cells, keyed by {@link cellName}: a
+ * {@link MergeSpan} for the cell that draws the merge (its first rendered one) and null
+ * for the cells it covers. `rowPanes` and `columnPanes` list the rendered rows/columns
+ * of each pane (frozen, scrolling); every pane draws its own piece of a merge.
  */
-export function mergeLayout(merges: readonly CellRange[], first: number, last: number, columns: number): Map<string, MergeSpan | null> {
+export function mergeLayout(
+  merges: readonly CellRange[],
+  rowPanes: readonly (readonly number[])[],
+  columnPanes: readonly (readonly number[])[],
+): Map<string, MergeSpan | null> {
   const out = new Map<string, MergeSpan | null>();
-  const area = { top: first, left: 1, bottom: last, right: columns };
+  const pieces = (panes: readonly (readonly number[])[], from: number, to: number) =>
+    panes
+      .filter((pane) => pane.length > 0 && pane[0]! <= to && pane[pane.length - 1]! >= from)
+      .map((pane) => pane.filter((index) => index >= from && index <= to))
+      .filter((piece) => piece.length > 0);
   for (const merge of merges) {
-    if (!intersects(merge, area)) continue;
-    const top = Math.max(merge.top, first);
-    const bottom = Math.min(merge.bottom, last);
-    const right = Math.min(merge.right, columns);
-    for (let row = top; row <= bottom; row++) {
-      for (let col = merge.left; col <= right; col++) out.set(cellName({ row, col }), null);
+    const rowPieces = pieces(rowPanes, merge.top, merge.bottom);
+    const columnPieces = rowPieces.length ? pieces(columnPanes, merge.left, merge.right) : [];
+    const split = rowPieces.length * columnPieces.length > 1;
+    for (const rows of rowPieces) {
+      for (const columns of columnPieces) {
+        for (const row of rows) for (const col of columns) out.set(cellName({ row, col }), null);
+        const first = { row: rows[0]!, col: columns[0]! };
+        out.set(cellName(first), {
+          anchor: { row: merge.top, col: merge.left },
+          rowSpan: rows.length,
+          colSpan: columns.length,
+          ...(split ? { piece: first } : {}),
+        });
+      }
     }
-    out.set(cellName({ row: top, col: merge.left }), {
-      anchor: { row: merge.top, col: merge.left },
-      rowSpan: bottom - top + 1,
-      colSpan: right - merge.left + 1,
-    });
   }
   return out;
 }
 
-/** First and last (inclusive) row to render for a scroll position. */
-export function visibleRows(scrollTop: number, viewportHeight: number, rows: number, overscan = 10): { first: number; last: number } {
-  const first = clamp(Math.floor(scrollTop / ROW_HEIGHT) + 1 - overscan, 1, Math.max(rows, 1));
-  const last = clamp(Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + overscan, first, Math.max(rows, 1));
-  return { first, last };
+/**
+ * First and last (inclusive) row to render below `frozen` frozen rows for a scroll
+ * position; `overscan` more visible rows are added at both ends.
+ */
+export function visibleRows(
+  axis: Axis,
+  scrollTop: number,
+  viewportHeight: number,
+  rows: number,
+  frozen = 0,
+  overscan = 10,
+): { first: number; last: number } {
+  const low = Math.min(frozen + 1, Math.max(rows, 1));
+  const top = axis.at(scrollTop + axis.offset(frozen + 1), rows);
+  const bottom = axis.at(Math.max(scrollTop + viewportHeight - 1, 0), rows);
+  const first = Math.max(axis.step(top, -overscan, rows), low);
+  return { first, last: Math.max(axis.step(bottom, overscan, rows), first) };
+}
+
+/** Height in CSS px of a row whose height is given in points; 0 (hidden) for zero. */
+export function rowPx(points: number): number {
+  if (!Number.isFinite(points)) return ROW_HEIGHT;
+  return points <= 0 ? 0 : clamp(Math.round(points * PX_PER_POINT), MIN_ROW_PX, MAX_ROW_PX);
+}
+
+/** Height in points (two decimals) of a row `px` CSS px high. */
+export function rowPoints(px: number): number {
+  return Math.min(Math.round((clamp(px, MIN_ROW_PX, MAX_ROW_PX) / PX_PER_POINT) * 100) / 100, 409);
 }
 
 /** Width in CSS px of a column whose width is given in characters (Excel units). */
@@ -580,6 +659,37 @@ export function columnWidthOperations(sheet: number, col: number, px: number, se
     op: "set_column_width",
     params: { sheet, column: columnLetter(first + i), width },
   }));
+}
+
+/**
+ * Operations that make row `row` `px` CSS px high — together with every selected row
+ * when `row` is one of several whole selected rows.
+ */
+export function rowHeightOperations(sheet: number, row: number, px: number, selection: SheetSelection): EditOperation[] {
+  const range = rangeOf(selection);
+  const all = selection.span === "rows" && row >= range.top && row <= range.bottom && range.bottom - range.top < MAX_OPERATIONS;
+  const [first, last] = all ? [range.top, range.bottom] : [row, row];
+  const height = rowPoints(px);
+  return Array.from({ length: last - first + 1 }, (_, i) => ({ op: "set_row_height", params: { sheet, row: first + i, height } }));
+}
+
+/** Most rows hidden at once (each one is stored in the file). */
+export const MAX_HIDE_ROWS = 10_000;
+
+/** The operation that hides or shows rows/columns `first`..`last`. */
+export function hiddenOperation(sheet: number, axis: "rows" | "cols", first: number, last: number, hidden: boolean): EditOperation {
+  const span = axis === "rows" ? [first, last] : [columnLetter(first), columnLetter(last)];
+  return { op: "set_hidden", params: { sheet, [axis]: span, hidden } };
+}
+
+/**
+ * The first cell left unfrozen when freezing at a selection: rows above and columns
+ * left of its top-left cell stay in view (only rows for whole selected rows, only
+ * columns for whole columns). Null when nothing would be frozen.
+ */
+export function freezeCell(range: CellRange): string | null {
+  const cell = cellName({ row: range.top, col: range.left });
+  return cell === "A1" ? null : cell;
 }
 
 /** Most rows / columns one insert or delete operation accepts. */
