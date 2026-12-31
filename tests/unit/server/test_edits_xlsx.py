@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, time
 from pathlib import Path
 from typing import Any
 
@@ -138,6 +139,36 @@ def test_set_range_and_clear_range(tmp_path: Path) -> None:
     _apply(path, _op("clear_range", range="G1:I2"))
     ws = load_workbook(path)["成績"]
     assert all(c.value is None for r in ws["G1:I2"] for c in r)
+
+
+def test_set_range_with_source_and_typed_values(tmp_path: Path) -> None:
+    path = _xlsx(tmp_path)
+    typed = [
+        {"type": "text", "value": "=A1"},
+        {"type": "date", "value": "2026-01-05T00:00:00"},
+        {"type": "date", "value": "2026-01-05T08:30:00"},
+        {"type": "date", "value": "08:30:00"},
+        "=C2*2",
+    ]
+    _apply(path, _op("set_range", top_left="G3", rows=[typed], source="D2:H2"))
+    row = next(iter(load_workbook(path)["成績"]["G3:K3"]))
+    assert [c.data_type for c in row] == ["s", "d", "d", "d", "f"]
+    assert row[0].value == "=A1" and row[4].value == "=F3*2"
+    assert row[1].number_format == "yyyy-mm-dd"
+    assert row[1].value == datetime(2026, 1, 5)
+    assert row[2].value == datetime(2026, 1, 5, 8, 30) and row[3].value == time(8, 30)
+
+
+@pytest.mark.parametrize("value", ["", "昨天", "2026-13-01", "2026-01-05T00:00:00+08:00", "08:30Z"])
+def test_set_range_rejects_invalid_dates(tmp_path: Path, value: str) -> None:
+    rows = [[{"type": "date", "value": value}]]
+    _invalid(_xlsx(tmp_path), _op("set_range", rows=rows), match="invalid date or time")
+
+
+def test_set_range_rejects_an_unusable_source(tmp_path: Path) -> None:
+    path = _xlsx(tmp_path)
+    _invalid(path, _op("set_range", rows=[["=A1"]], source="A1:"), match="source")
+    _invalid(path, _op("set_range", rows=[["=A1"]], source="A:B"), match="Invalid cell reference")
 
 
 def test_set_range_limits_are_validated(tmp_path: Path) -> None:

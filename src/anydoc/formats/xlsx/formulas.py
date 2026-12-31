@@ -1661,7 +1661,7 @@ class FormulaEngine:
                 values: dict[str, Any] = {}
                 for row in ws.iter_rows():
                     for cell in row:
-                        if _formula_text(cell.value) is not None:
+                        if _formula_text(cell) is not None:
                             values[cell.coordinate] = _export(
                                 self.cell_value(ws, cell.row or 0, cell.column or 0)
                             )
@@ -1701,7 +1701,7 @@ class FormulaEngine:
         raw = ws._cells.get((row, col))  # noqa: SLF001 - avoid creating cells while reading
         if raw is None:
             return None
-        text = _formula_text(raw.value)
+        text = _formula_text(raw)
         if text is None:
             return _norm_cell(raw.value)
         if key in self._active:
@@ -1816,7 +1816,10 @@ class FormulaEngine:
             raise NUM from None
 
 
-def _formula_text(value: Any) -> str | None:
+def _formula_text(cell: Any) -> str | None:
+    value = cell.value
+    if cell.data_type == "s":
+        return None  # text that only looks like a formula
     if isinstance(value, str) and value.startswith("=") and len(value) > 1:
         return value
     text = getattr(value, "text", None)  # ArrayFormula

@@ -178,9 +178,19 @@ class XlsxDocument:
         _edit.set_cell(self._sheet(sheet), coordinate, value)
         self._touch()
 
-    def set_range(self, sheet: int | str, top_left: str, rows: Sequence[Sequence[Any]]) -> str:
-        """Write a 2-D block starting at ``top_left``; return the range written."""
-        result = _edit.set_range(self._sheet(sheet), top_left, rows)
+    def set_range(
+        self,
+        sheet: int | str,
+        top_left: str,
+        rows: Sequence[Sequence[Any]],
+        source: str | None = None,
+    ) -> str:
+        """Write a 2-D block starting at ``top_left``; return the range written.
+
+        With ``source`` (the range the block was copied from) relative references in
+        formulas move along with the block.
+        """
+        result = _edit.set_range(self._sheet(sheet), top_left, rows, source)
         self._touch()
         return result
 

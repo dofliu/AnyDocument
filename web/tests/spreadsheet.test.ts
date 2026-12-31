@@ -116,6 +116,16 @@ class FakeServer {
       const value = op.params.value as Value;
       if (value === null) sheet.cells.delete(op.params.cell as string);
       else sheet.cells.set(op.params.cell as string, value);
+    } else if (op.op === "set_range") {
+      const at = parseCellName(op.params.top_left as string)!;
+      (op.params.rows as (Value | { value: string })[][]).forEach((row, r) =>
+        row.forEach((item, c) => {
+          const value = item !== null && typeof item === "object" ? item.value : item;
+          const name = cellName({ row: at.row + r, col: at.col + c });
+          if (value === null) sheet.cells.delete(name);
+          else sheet.cells.set(name, value);
+        }),
+      );
     } else if (op.op === "clear_range") {
       const range = parseRange(op.params.range as string)!;
       for (const key of [...sheet.cells.keys()]) {
@@ -1443,5 +1453,154 @@ describe("row heights, hidden rows and columns, frozen panes", () => {
     expect(root.querySelector("[data-resize-row]")).toBeNull();
     btn("sheet-freeze").click();
     expect(root.querySelector('[data-testid="freeze-menu"]')).toBeNull();
+  });
+
+  // --- copy and paste (T113f) ---
+  /** Dispatch a clipboard event on the focused element; `data` is the clipboard's content. */
+  const clipboard = (type: "copy" | "cut" | "paste", data = new Map<string, string>()) => {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", {
+      value: { setData: (kind: string, text: string) => data.set(kind, text), getData: (kind: string) => data.get(kind) ?? "" },
+    });
+    (document.activeElement ?? document.body).dispatchEvent(event);
+    return { data, handled: event.defaultPrevented };
+  };
+  const plain = (text: string) => new Map([["text/plain", text]]);
+  const select = (text: string) => {
+    const nameBox = tid<HTMLInputElement>("sheet-name-box");
+    nameBox.value = text;
+    key(nameBox, "Enter");
+  };
+  const notices = () => document.body.textContent ?? "";
+
+  it("copies cells and pastes them with their formulas as one step", async () => {
+    await mount();
+    await ready();
+    select("B1:C3");
+    const { data, handled } = clipboard("copy");
+    expect(handled).toBe(true);
+    expect(data.get("text/plain")).toBe("3\tTRUE\n4\t\n7\t");
+    select("D5");
+    clipboard("paste", data);
+    await idle(1);
+    expect(server.edits[0]).toEqual([
+      { op: "set_range", params: { sheet: 0, top_left: "D5", rows: [[3, true], [4, null], ["=B1+B2", null]], source: "B1:C3" } },
+    ]);
+    expect(view().dataset.selection).toBe("D5:E7");
+    expect(view().dataset.active).toBe("D5");
+    expect(btn("sheet-undo").title).toContain("寫入範圍");
+    // The same text without the mark of this copy came from somewhere else.
+    select("G1");
+    clipboard("paste", plain(data.get("text/plain")!));
+    await idle(2);
+    expect(server.edits[1]![0]!.params.rows).toEqual([[3, true], [4, null], [7, null]]);
+  });
+
+  it("fills a selection that is a multiple of the copied cells", async () => {
+    await mount();
+    await ready();
+    select("B3");
+    const { data } = clipboard("copy");
+    select("D1:E2");
+    clipboard("paste", data);
+    await idle(1);
+    expect(server.edits[0]![0]!.params).toMatchObject({ top_left: "D1", rows: [["=B1+B2", "=B1+B2"], ["=B1+B2", "=B1+B2"]], source: "B3" });
+    // Whole columns are pasted into once.
+    select("H:I");
+    clipboard("paste", data);
+    await idle(2);
+    expect(server.edits[1]![0]!.params.rows).toEqual([["=B1+B2"]]);
+  });
+
+  it("copies whole columns up to the used range and says when there is nothing", async () => {
+    await mount();
+    await ready();
+    select("A:B");
+    expect(clipboard("copy").data.get("text/plain")).toBe("名稱\t3\n\t4\n\t7");
+    select("F:F");
+    expect(clipboard("copy").data.size).toBe(0);
+    expect(notices()).toContain("沒有內容可複製");
+    select("A1:B60000");
+    expect(clipboard("copy").data.size).toBe(0);
+    expect(notices()).toContain("一次最多複製 100,000");
+  });
+
+  it("treats merged cells as one and refuses to paste into covered ones", async () => {
+    const sheets = defaultSheets();
+    sheets[0]!.merged = ["A5:B6"];
+    sheets[0]!.cells.set("A5", "合併");
+    await mount("xlsx", sheets);
+    await ready();
+    mouse(td("A5"), "mousedown");
+    window.dispatchEvent(new MouseEvent("mouseup"));
+    expect(view().dataset.selection).toBe("A5:B6");
+    const { data } = clipboard("copy");
+    expect(data.get("text/plain")).toBe("合併");
+    clipboard("paste", plain("新\n值"));
+    expect(notices()).toContain("合併儲存格 A5:B6");
+    expect(server.edits).toHaveLength(0);
+    clipboard("paste", plain("新"));
+    await idle(1);
+    expect(server.edits[0]![0]!.params).toEqual({ sheet: 0, top_left: "A5", rows: [["新"]] });
+    expect(td("A5").textContent).toBe("新");
+  });
+
+  it("reads cells that are not loaded before copying them", async () => {
+    const sheets = defaultSheets();
+    sheets[0]!.cells.set("B500", "=B1+B2");
+    await mount("xlsx", sheets);
+    await ready();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      select("B:B");
+      clipboard("copy");
+      await vi.waitFor(() => expect(notices()).toContain("已複製 B1:B500"));
+      expect(server.cellQueries).toContain("0!B1:B500");
+      const text = writeText.mock.calls[0]![0] as string;
+      expect(text.split("\n")).toHaveLength(500);
+      select("D1");
+      clipboard("paste", plain(text.replace(/\n/g, "\r\n")));
+      await idle(1);
+      expect(server.edits[0]![0]!.params.source).toBe("B1:B500");
+
+      // Without permission the cells wait for another Ctrl+C.
+      writeText.mockRejectedValue(new Error("denied"));
+      select("B:B");
+      expect(clipboard("copy").data.size).toBe(0);
+      await vi.waitFor(() => expect(notices()).toContain("再按一次 Ctrl+C"));
+      expect(clipboard("copy").data.get("text/plain")).toBe(text);
+
+      server.failCells = true;
+      select("A1:B500");
+      clipboard("copy");
+      await vi.waitFor(() => expect(notices()).toContain("無法複製"));
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("leaves the clipboard of text boxes alone and does not paste into read-only formats", async () => {
+    await mount();
+    await ready();
+    key(grid(), "F2");
+    expect(document.activeElement).toBe(tid("sheet-editor"));
+    expect(clipboard("copy").handled).toBe(false);
+    expect(clipboard("paste", plain("x")).handled).toBe(false);
+    key(tid("sheet-editor"), "Escape");
+    clipboard("paste", plain(""));
+    expect(notices()).toContain("剪貼簿沒有");
+    expect(clipboard("cut").data.size).toBe(0);
+    expect(notices()).toContain("尚不支援剪下");
+    expect(server.edits).toHaveLength(0);
+    app?.destroy();
+    root.remove();
+
+    await mount("csv");
+    await ready();
+    select("A1");
+    expect(clipboard("copy").data.get("text/plain")).toBe("名稱");
+    expect(clipboard("paste", plain("x")).handled).toBe(false);
+    expect(server.edits).toHaveLength(0);
   });
 });

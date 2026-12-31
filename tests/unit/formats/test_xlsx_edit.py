@@ -12,6 +12,7 @@ import anydoc
 from anydoc.core.model import Capability
 from anydoc.core.registry import registry
 from anydoc.formats.xlsx import XlsxDocument, XlsxHandler
+from anydoc.formats.xlsx.edit import LiteralText
 
 
 @pytest.fixture(autouse=True)
@@ -205,6 +206,40 @@ def test_values_in_merged_cells() -> None:
     again = _roundtrip(doc)
     assert again.rows() == [[None, None, None], [None, None, 6]]
     assert again.merged_cells(0) == ["A1:B2"]
+
+
+def test_set_range_leaves_covered_cells_alone_when_nothing_is_written() -> None:
+    doc = _new()
+    doc.set_range(0, "A1", [["標題", 2], [3, 4]])
+    doc.merge_cells(0, "A1:B1")
+    doc.set_range(0, "A1", [["新", None], [5, None]])
+    again = _roundtrip(doc)
+    assert again.rows() == [["新", None], [5, None]]
+    assert again.merged_cells(0) == ["A1:B1"]
+
+
+def test_set_range_with_source_moves_relative_references() -> None:
+    doc = _new()
+    doc.set_range(0, "A1", [[1, 10, "=A1+B1"], [2, 20, "=A2+$B$1"], [3, 30, "=SUM(A$1:A3)"]])
+    # Pasted twice as high as it was copied: every repetition is relative to its own place.
+    block = [["=A1+B1"], ["=A2+$B$1"]]
+    assert doc.set_range(0, "D2", block * 2, source="C1:C2") == "D2:D5"
+    cells = {c.coordinate: c.formula for c in _roundtrip(doc).cells(0)}
+    assert [cells[f"D{r}"] for r in range(2, 6)] == ["=B2+C2", "=B3+$B$1", "=B4+C4", "=B5+$B$1"]
+    doc.set_range(0, "A9", [["=A1+B1", "text", LiteralText("=A1")]], source="C1:E1")
+    cells = {c.coordinate: (c.type, c.value, c.formula) for c in _roundtrip(doc).cells(0)}
+    assert cells["A9"][2] == "=#REF!+#REF!"
+    assert cells["C9"] == ("string", "=A1", None)
+    with pytest.raises(ValueError, match="Invalid cell reference"):
+        doc.set_range(0, "A1", [["=A1"]], source="A:C")
+
+
+def test_literal_text_is_not_calculated() -> None:
+    doc = _new()
+    doc.set_range(0, "A1", [[LiteralText("=1+2"), "=LEN(A1)", LiteralText("#N/A")]])
+    again = _roundtrip(doc)
+    assert again.calculate() == {again.sheets()[0].name: {"B1": 4}}
+    assert [c.type for c in again.cells(0)] == ["string", "formula", "string"]
 
 
 def test_merge_cells_errors() -> None:

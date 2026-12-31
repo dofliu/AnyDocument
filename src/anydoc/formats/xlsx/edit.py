@@ -12,7 +12,17 @@ from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
 from openpyxl.worksheet.cell_range import CellRange
 from openpyxl.worksheet.worksheet import Worksheet
 
-from anydoc.formats.xlsx.structure import delete_references, rename_references, shift_cells
+from anydoc.formats.xlsx.structure import (
+    delete_references,
+    rename_references,
+    shift_cells,
+    translate_formula,
+)
+
+
+class LiteralText(str):
+    """Text stored as it is, even when it looks like a formula or an error (``=x``)."""
+
 
 _BAD_TITLE = re.compile(r"[\[\]:*?/\\]")
 MAX_TITLE = 31
@@ -112,19 +122,43 @@ def _writable(ws: Worksheet, cell: Any) -> Any:
     return cell
 
 
-def set_range(ws: Worksheet, top_left: str, rows: Sequence[Sequence[Any]]) -> str:
-    """Write a 2-D block of values starting at ``top_left``; return the range written."""
+def set_range(
+    ws: Worksheet, top_left: str, rows: Sequence[Sequence[Any]], source: str | None = None
+) -> str:
+    """Write a 2-D block of values starting at ``top_left``; return the range written.
+
+    ``source`` is the range the values were copied from: relative references in formulas
+    then move along, as when pasting in a spreadsheet application. A block larger than
+    ``source`` holds repetitions of it. Cells covered by a merged range accept only ``None``.
+    """
+    origin = CellRange(_norm(source)) if source is not None else None
     col_letter, row0 = coordinate_from_string(_norm(top_left))
     col0 = column_index_from_string(col_letter)
     width = 0
     for r, values in enumerate(rows):
         width = max(width, len(values))
         for c, value in enumerate(values):
-            _writable(ws, ws.cell(row=row0 + r, column=col0 + c)).value = value
+            cell = ws.cell(row=row0 + r, column=col0 + c)
+            if value is None and isinstance(cell, MergedCell):
+                continue  # covered by a merge: never holds a value
+            if origin is not None and _is_formula(value):
+                size = origin.size
+                value = translate_formula(
+                    value,
+                    row0 + r - origin.min_row - r % size["rows"],
+                    col0 + c - origin.min_col - c % size["columns"],
+                )
+            _writable(ws, cell).value = value
+            if isinstance(value, LiteralText):
+                cell.data_type = "s"
     if not rows or width == 0:
         return f"{top_left.upper()}:{top_left.upper()}"
     end = ws.cell(row=row0 + len(rows) - 1, column=col0 + width - 1).coordinate
     return f"{ws.cell(row=row0, column=col0).coordinate}:{end}"
+
+
+def _is_formula(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith("=") and not isinstance(value, LiteralText)
 
 
 def clear_range(ws: Worksheet, cell_range: str) -> int:

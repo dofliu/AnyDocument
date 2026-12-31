@@ -225,6 +225,35 @@ def shift_formula(
     return _FORMULA_RE.sub(replace, text)
 
 
+def translate_formula(text: str, rows: int, cols: int) -> str:
+    """Rewrite formula text copied ``rows`` down and ``cols`` to the right.
+
+    Relative references move along, absolute parts (``$A$1``) stay, and a reference that
+    would leave the sheet becomes ``#REF!``, as when copying in a spreadsheet application.
+    """
+
+    def move(end: str | None, delta: int, limit: int) -> str | None:
+        """New form of one row or column part; ``None`` when off the sheet."""
+        if not end or end.startswith("$"):
+            return end or ""
+        number = int(end) if end.isdigit() else column_index_from_string(end.upper())
+        if not 1 <= number + delta <= limit:
+            return None
+        return str(number + delta) if end.isdigit() else get_column_letter(number + delta)
+
+    def replace(m: re.Match[str]) -> str:
+        if not (m["c1"] or m["cc1"] or m["rr1"]) or not _valid_reference(m):
+            return m[0]
+        c1, c2 = (move(c, cols, MAX_COL) for c in (m["c1"] or m["cc1"], m["c2"] or m["cc2"]))
+        r1, r2 = (move(r, rows, MAX_ROW) for r in (m["r1"] or m["rr1"], m["r2"] or m["rr2"]))
+        if c1 is None or c2 is None or r1 is None or r2 is None:
+            return REF_ERROR
+        second = f":{c2}{r2}" if c2 or r2 else ""
+        return f"{m['prefix'] or ''}{c1}{r1}{second}"
+
+    return text if rows == cols == 0 else _FORMULA_RE.sub(replace, text)
+
+
 def _uses_removed(table: str, columns: str, removed: dict[str, set[str] | None]) -> bool:
     if table.lower() not in removed:
         return False

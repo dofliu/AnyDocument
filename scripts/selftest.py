@@ -482,6 +482,24 @@ def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
         "xlsx 合併範圍可清除內容",
         lambda: edit_keeps_results(t, merged, [12, 12]),
     )
+    # Calc!A1 sums Data!A1:A4; its copy one row down must sum Data!A2:A5 instead.
+    paste = [
+        {
+            "op": "set_range",
+            "params": {
+                "sheet": "Calc",
+                "top_left": "A2",
+                "rows": [["=SUM(Data!A1:A4)"]],
+                "source": "A1",
+            },
+        }
+    ]
+    t.check(
+        "sheet.xlsx.paste_formulas",
+        "試算表查詢",
+        "xlsx 貼上的公式隨位置調整相對參照",
+        lambda: edit_keeps_results(t, paste, [15, 14]),
+    )
     # A new sheet that reuses a deleted sheet's name must not revive the old references.
     delete = [
         {"op": "delete_sheet", "params": {"sheet": "Data"}},

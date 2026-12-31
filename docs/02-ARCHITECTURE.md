@@ -195,6 +195,10 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   鍵盤移動與凍結位置都由它計算，不得再假設固定列高。凍結的列/欄以 `position: sticky` 固定且永遠渲染，合併儲存格依窗格分段
   （`mergeLayout` 的 `piece`）。伺服器的凍結列欄數一律以 `formats.xlsx.style.frozen_counts` 取得：`pane.topLeftCell`
   是捲動後顯示的第一格，不等於凍結位置。
+- 試算表剪貼簿（T113f）：`web/src/spreadsheet-clipboard.ts`。剪貼簿放 TSV（顯示文字）與自訂型別 `application/x-anydoc-clip`（本次複製的 id）；
+  公式與型別留在前端模組內，貼上時 id 相符才使用，否則一律視為外部文字。公式的相對參照由伺服器調整：`set_range` 的 `source`
+  （複製來源範圍）→ `formats.xlsx.structure.translate_formula`，前端不解析公式。`rows` 的項目除純量外可為 `{"type": "text"|"date", "value"}`：
+  `text` 不會被當成公式或錯誤值，`date` 為 ISO 8601。
 - 編輯端點（`anydoc.server.edits`，可脫離框架單獨使用）：`GET /docs/{id}/operations`（該格式可用操作與參數 JSON Schema）、
   `POST /docs/{id}/edit`（body `{"operations": [{"op": "rotate_pages", "params": {...}}]}`，最多 100 個，依序套用為一個可復原步驟，
   任一失敗則文件不變；參數以 pydantic 白名單模型驗證（`extra="forbid"`），不開放 `font_path`、`password` 等伺服器端選項）、

@@ -29,6 +29,8 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date, datetime
+from datetime import time as time_of_day
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -49,7 +51,7 @@ import anydoc
 from anydoc.core.errors import AnyDocError, OperationNotSupportedError, SecurityLimitError
 from anydoc.core.model import Document
 from anydoc.formats.pptx.shapes import SHAPE_KINDS, find_shape, to_emu
-from anydoc.formats.xlsx.edit import get_sheet
+from anydoc.formats.xlsx.edit import LiteralText, get_sheet
 
 __all__ = [
     "DEFAULT_MAX_HISTORY",
@@ -537,13 +539,47 @@ class _XlsxSetCell(_XlsxSheet):
     value: _CellValue = Field(description="`=...` strings become formulas; null clears.")
 
 
+def _xlsx_date(text: str) -> date | time_of_day:
+    """Parse ISO 8601 text; midnight gives a plain date (Excel stores both alike)."""
+    with contextlib.suppress(ValueError):
+        moment = datetime.fromisoformat(text)
+        if moment.tzinfo is None:
+            return moment.date() if moment.time() == time_of_day() else moment
+    with contextlib.suppress(ValueError):
+        clock = time_of_day.fromisoformat(text)
+        if clock.tzinfo is None:
+            return clock
+    raise ValueError(f"invalid date or time {text!r} (ISO 8601 without time zone)")
+
+
+class _XlsxTyped(_Params):
+    type: Literal["text", "date"] = Field(
+        description="`text`: kept as text even when it looks like a formula; `date`: ISO 8601."
+    )
+    value: str
+
+    @model_validator(mode="after")
+    def _parses(self) -> _XlsxTyped:
+        self.native()
+        return self
+
+    def native(self) -> LiteralText | date | time_of_day:
+        return LiteralText(self.value) if self.type == "text" else _xlsx_date(self.value)
+
+
 class _XlsxSetRange(_XlsxSheet):
     top_left: _CellRef = "A1"
-    rows: list[list[_CellValue]] = Field(min_length=1, max_length=10_000)
+    rows: list[list[_CellValue | _XlsxTyped]] = Field(min_length=1, max_length=10_000)
+    source: _CellRange | None = Field(
+        default=None,
+        description="Range the rows were copied from (`A1:C3`): relative references move along.",
+    )
 
     @field_validator("rows")
     @classmethod
-    def _limit(cls, rows: list[list[_CellValue]]) -> list[list[_CellValue]]:
+    def _limit(
+        cls, rows: list[list[_CellValue | _XlsxTyped]]
+    ) -> list[list[_CellValue | _XlsxTyped]]:
         if sum(len(r) for r in rows) > MAX_XLSX_CELLS:
             raise ValueError(f"at most {MAX_XLSX_CELLS} cells per operation")
         if max(len(r) for r in rows) > _XLSX_MAX_COL:
@@ -1860,6 +1896,14 @@ def _rename(**names: str) -> _Prepare:
     return prepare
 
 
+def _xlsx_rows(kwargs: dict[str, Any]) -> dict[str, Any]:
+    rows = [
+        [_XlsxTyped(**v).native() if isinstance(v, dict) else v for v in row]
+        for row in kwargs["rows"]
+    ]
+    return {**kwargs, "rows": rows}
+
+
 def _xlsx_cols_at(kwargs: dict[str, Any]) -> dict[str, Any]:
     at = kwargs["at"]
     return {**kwargs, "at": at if isinstance(at, int) else _xlsx_col_index(at)}
@@ -1906,7 +1950,12 @@ _XLSX_OPERATIONS: tuple[tuple[str, str, type[BaseModel], _Apply], ...] = (
         _XlsxSetCell,
         _xlsx_call("set_cell", prepare=_rename(cell="coordinate")),
     ),
-    ("set_range", "Write a 2-D block of values.", _XlsxSetRange, _xlsx_call("set_range")),
+    (
+        "set_range",
+        "Write a 2-D block of values.",
+        _XlsxSetRange,
+        _xlsx_call("set_range", prepare=_xlsx_rows),
+    ),
     (
         "clear_range",
         "Clear values in a range (formatting kept).",

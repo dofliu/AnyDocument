@@ -31,7 +31,13 @@ from PIL import Image
 
 from anydoc.formats.xlsx import edit
 from anydoc.formats.xlsx.handler import XlsxDocument
-from anydoc.formats.xlsx.structure import MAX_COL, MAX_ROW, Shift, shift_formula
+from anydoc.formats.xlsx.structure import (
+    MAX_COL,
+    MAX_ROW,
+    Shift,
+    shift_formula,
+    translate_formula,
+)
 
 
 def _wb(rows: int = 10, cols: int = 5) -> tuple[Any, Any]:
@@ -595,3 +601,22 @@ def test_file_round_trip(tmp_path: Path) -> None:
     doc.save(path)
     again = XlsxHandler().open(path)
     assert again.calculate()["Data"] == {"G1": sum(r * 100 + 1 for r in range(1, 11))}
+
+
+@pytest.mark.parametrize(
+    ("text", "rows", "cols", "expected"),
+    [
+        ("=A1+$B$2+C$3+$D4", 2, 1, "=B3+$B$2+D$3+$D6"),
+        ("=SUM(A1:B2,'我的 表'!C3,Data!D4:E5)", 1, 1, "=SUM(B2:C3,'我的 表'!D4,Data!E5:F6)"),
+        ("=SUM(A:B)+SUM($C:D)+SUM(2:3)", 1, 1, "=SUM(B:C)+SUM($C:E)+SUM(3:4)"),
+        ("=S1:S3!A1+[1]Sheet1!A1", 0, 1, "=S1:S3!B1+[1]Sheet1!B1"),
+        ('="A1"&LOG10(A1)&Rate_A1&T1[A1]', 1, 0, '="A1"&LOG10(A2)&Rate_A1&T1[A1]'),
+        ("=ZZZ1+a1", 1, 1, "=ZZZ1+B2"),
+        ("=A2+B1+1.5", -1, 0, "=A1+#REF!+1.5"),
+        ("=A1:C3", 0, -1, "=#REF!"),
+        (f"=A{MAX_ROW}+XFD1+$XFD1", 1, 1, "=#REF!+#REF!+$XFD2"),
+        ("=A1", 0, 0, "=A1"),
+    ],
+)
+def test_translate_formula(text: str, rows: int, cols: int, expected: str) -> None:
+    assert translate_formula(text, rows, cols) == expected

@@ -390,3 +390,96 @@ test("shows and changes row heights, hidden rows and columns, and frozen panes",
   await done(8);
   expect((await layout()).freeze_panes).toBeNull();
 });
+
+test("copies and pastes formulas, dates and text of other programs", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const id = await upload(page, "品名,數量,單價\n蘋果,3,10\n香蕉,4,20\n", "xlsx");
+  const edit = (operations: unknown[]) => page.request.post(`/api/docs/${id}/edit`, { data: { operations } });
+  const prepared = await edit([
+    { op: "set_range", params: { top_left: "D1", rows: [["小計"], ["=B2*C2"], [{ type: "text", value: "=文字" }]] } },
+    { op: "set_cell", params: { cell: "F1", value: "第一行\n第\t二 \"行\"" } },
+    { op: "set_range", params: { top_left: "F2", rows: [[{ type: "date", value: "2026-01-05" }]] } },
+  ]);
+  expect(prepared.ok()).toBe(true);
+  await page.goto(`/#/docs/${id}/spreadsheet`);
+  const view = page.getByTestId("spreadsheet");
+  const done = async (version: number) => {
+    await expect(view).toHaveAttribute("data-version", String(version));
+    await expect(view).toHaveAttribute("aria-busy", "false");
+  };
+  const goTo = async (name: string) => {
+    await page.getByTestId("sheet-name-box").fill(name);
+    await page.getByTestId("sheet-name-box").press("Enter");
+  };
+  const clipboardText = () => page.evaluate(() => navigator.clipboard.readText());
+  await expect(cell(page, 2, 4)).toHaveText("30");
+
+  // A formula copied one row down refers to that row.
+  await cell(page, 2, 4).click();
+  await page.keyboard.press("Control+c");
+  expect(await clipboardText()).toBe("30");
+  await goTo("E3");
+  await page.keyboard.press("Control+v");
+  await done(2);
+  expect(await serverCell(page, id, "E3")).toMatchObject({ formula: "=C3*D3" });
+  await page.keyboard.press("Control+z");
+  await done(1);
+  expect(await serverCell(page, id, "E3")).toBeNull();
+
+  // Fill two rows from one; text that looks like a formula stays text.
+  await goTo("D2:D3");
+  await page.keyboard.press("Control+c");
+  await goTo("G2:G5");
+  await page.keyboard.press("Control+v");
+  await done(3);
+  await expect(view).toHaveAttribute("data-selection", "G2:G5");
+  expect(await serverCell(page, id, "G4")).toMatchObject({ formula: "=E4*F4" });
+  expect(await serverCell(page, id, "G5")).toMatchObject({ formula: null, value: "=文字" });
+
+  // Line breaks, tabs and quotes survive the clipboard as text.
+  await goTo("F1");
+  await page.keyboard.press("Control+c");
+  const text = await clipboardText();
+  expect(text.replace(/\r\n/g, "\n")).toBe('"第一行\n第\t二 ""行"""');
+  await page.evaluate((value) => navigator.clipboard.writeText(`${value}\t1,234\r\n=B2+B3\t\r\n`), text);
+  await goTo("A10");
+  await page.keyboard.press("Control+v");
+  await done(4);
+  expect(await serverCell(page, id, "A10")).toMatchObject({ value: "第一行\n第\t二 \"行\"" });
+  expect(await serverCell(page, id, "B10")).toMatchObject({ value: 1234 });
+  await expect(cell(page, 11, 1)).toHaveText("7");
+
+  // A date stays a date.
+  await goTo("F2");
+  await page.keyboard.press("Control+c");
+  await goTo("F8");
+  await page.keyboard.press("Control+v");
+  await done(5);
+  await expect(cell(page, 8, 6)).toHaveText("2026-01-05");
+  expect(await serverCell(page, id, "F8")).toMatchObject({ type: "date" });
+
+  // Values may not land inside merged cells.
+  await goTo("A12:B12");
+  await page.getByTestId("sheet-merge").click();
+  await done(6);
+  await goTo("A11");
+  await page.evaluate(() => navigator.clipboard.writeText("1\t2\n3\t4"));
+  await page.keyboard.press("Control+v");
+  await expect(page.getByText("合併儲存格 A12:B12")).toBeVisible();
+  await expect(view).toHaveAttribute("data-version", "6");
+});
+
+test("copies a long column whose rows were never shown", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const lines = Array.from({ length: 1500 }, (_, i) => `品項${i + 1},${i + 1}`);
+  const id = await upload(page, `品名,數量\n${lines.join("\n")}\n`, "xlsx");
+  await page.goto(`/#/docs/${id}/spreadsheet`);
+  await expect(cell(page, 2, 2)).toHaveText("1");
+  await page.locator('thead th[data-col="2"]').click();
+  await page.keyboard.press("Control+c");
+  await expect(page.getByText("已複製 B1:B1501")).toBeVisible();
+  await page.locator('thead th[data-col="4"]').click();
+  await page.keyboard.press("Control+v");
+  await expect(page.getByTestId("spreadsheet")).toHaveAttribute("data-version", "1");
+  expect(await serverCell(page, id, "D1501")).toMatchObject({ value: 1500 });
+});
