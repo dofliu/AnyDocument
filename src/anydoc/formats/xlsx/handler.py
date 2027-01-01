@@ -200,6 +200,23 @@ class XlsxDocument:
         self._touch()
         return n
 
+    def move_range(
+        self,
+        sheet: int | str,
+        cell_range: str,
+        top_left: str,
+        to_sheet: int | str | None = None,
+    ) -> str:
+        """Move cells as with cut and paste; return the range they occupy now.
+
+        References to the cells follow, also to another sheet (``to_sheet``); references
+        to overwritten cells become ``#REF!``.
+        """
+        dest = self._sheet(to_sheet) if to_sheet is not None else None
+        result = _edit.move_range(self._sheet(sheet), cell_range, top_left, dest)
+        self._touch()
+        return result
+
     def add_sheet(self, title: str, index: int | None = None) -> int:
         """Add an empty sheet and return its index."""
         ws = _edit.add_sheet(self._wb, title, index)

@@ -199,6 +199,10 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   公式與型別留在前端模組內，貼上時 id 相符才使用，否則一律視為外部文字。公式的相對參照由伺服器調整：`set_range` 的 `source`
   （複製來源範圍）→ `formats.xlsx.structure.translate_formula`，前端不解析公式。`rows` 的項目除純量外可為 `{"type": "text"|"date", "value"}`：
   `text` 不會被當成公式或錯誤值，`date` 為 ISO 8601。
+- 剪下並移動（T113g）：`anydoc.formats.xlsx.move`，編輯操作 `move_range`。參照的新位置一律由 `Move.locate` 決定（完整位於來源
+  → 跟著移動；完整位於目的地 → `#REF!`；邊緣往外移 → 擴大；其餘不變），公式文字由 `move_formula` 改寫，走訪沿用 `structure` 的
+  `_rewrite_*`。所有檢查在變更前完成。條件式格式與資料驗證的公式相對於範圍左上角，以 `spread` 表示同一段文字被多少列欄使用。
+  前端只送出一個 `move_range`，不自行搬移內容；剪下狀態屬於檢視，文件有任何其他變更即取消。
 - 編輯端點（`anydoc.server.edits`，可脫離框架單獨使用）：`GET /docs/{id}/operations`（該格式可用操作與參數 JSON Schema）、
   `POST /docs/{id}/edit`（body `{"operations": [{"op": "rotate_pages", "params": {...}}]}`，最多 100 個，依序套用為一個可復原步驟，
   任一失敗則文件不變；參數以 pydantic 白名單模型驗證（`extra="forbid"`），不開放 `font_path`、`password` 等伺服器端選項）、
@@ -207,7 +211,7 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   結果寫入暫存檔後以 `os.replace` 原子替換並保證 mtime 改變，使渲染/轉換快取與 ETag 失效；編輯結果亦受單檔大小上限約束（413）。
   可編輯格式：PDF（18 種操作）、DOCX（34 種：段落/標題/清單/分頁、尋找取代、表格、頁面設定/頁首頁尾/頁碼、目錄、
   追蹤修訂接受/拒絕、註解、文件屬性；越界索引一律回 `invalid_operation`；需伺服器端檔案來源的 `add_image` 不開放）、
-  XLSX（36 種，單一操作上限 `MAX_XLSX_CELLS`）、PPTX（16 種）、DXF（34 種：圖層新增/修改/更名/刪除/清除/目前圖層、
+  XLSX（37 種，單一操作上限 `MAX_XLSX_CELLS`）、PPTX（16 種）、DXF（34 種：圖層新增/修改/更名/刪除/清除/目前圖層、
   LINE/CIRCLE/ARC/LWPOLYLINE/TEXT/MTEXT 新增、圖元修改/刪除/移動/旋轉/縮放/複製、圖塊定義/屬性定義/更名/刪除/清除/插入/
   屬性值/插入點變換/分解、尺寸標註（T107b，7 種）：線性/對齊/半徑/直徑標註新增、覆寫文字、重繪、刪除；座標須有限且 |值| ≤ 1e12、單一操作 handle/頂點 ≤ `MAX_DXF_HANDLES`（10,000）、文字 ≤ `MAX_DXF_TEXT`、
   `explode` 先估算產生圖元數，超過 `MAX_DXF_EXPLODE`（100,000）或巢狀過深即拒絕）。DWG 工作階段不可編輯（需先轉 DXF）。

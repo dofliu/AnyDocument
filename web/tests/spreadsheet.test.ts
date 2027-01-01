@@ -126,6 +126,19 @@ class FakeServer {
           else sheet.cells.set(name, value);
         }),
       );
+    } else if (op.op === "move_range") {
+      // Cells only: the references are the business of the real server.
+      const from = rangeOf(parseSelection(op.params.range as string)!);
+      const to = parseCellName(op.params.top_left as string)!;
+      const target = this.sheets[(op.params.to_sheet as number | undefined) ?? at]!;
+      const moved: [string, Value][] = [];
+      for (const [key, value] of [...sheet.cells]) {
+        const pos = parseCellName(key)!;
+        if (!inRange(from, pos)) continue;
+        sheet.cells.delete(key);
+        moved.push([cellName({ row: pos.row + to.row - from.top, col: pos.col + to.col - from.left }), value]);
+      }
+      for (const [key, value] of moved) target.cells.set(key, value);
     } else if (op.op === "clear_range") {
       const range = parseRange(op.params.range as string)!;
       for (const key of [...sheet.cells.keys()]) {
@@ -1590,8 +1603,6 @@ describe("row heights, hidden rows and columns, frozen panes", () => {
     key(tid("sheet-editor"), "Escape");
     clipboard("paste", plain(""));
     expect(notices()).toContain("剪貼簿沒有");
-    expect(clipboard("cut").data.size).toBe(0);
-    expect(notices()).toContain("尚不支援剪下");
     expect(server.edits).toHaveLength(0);
     app?.destroy();
     root.remove();
@@ -1601,6 +1612,164 @@ describe("row heights, hidden rows and columns, frozen panes", () => {
     select("A1");
     expect(clipboard("copy").data.get("text/plain")).toBe("名稱");
     expect(clipboard("paste", plain("x")).handled).toBe(false);
+    expect(clipboard("cut").handled).toBe(false);
     expect(server.edits).toHaveLength(0);
+  });
+
+  // --- cut and move (T113g) ---
+  it("moves cut cells with one operation and marks them until then", async () => {
+    await mount();
+    await ready();
+    select("B1:B3");
+    const { data, handled } = clipboard("cut");
+    expect(handled).toBe(true);
+    expect(data.get("text/plain")).toBe("3\n4\n7");
+    expect(server.edits).toHaveLength(0);
+    expect(view().dataset.cut).toBe("B1:B3");
+    expect(tid("sheet-status").textContent).toContain("已剪下 B1:B3");
+    expect(td("B2").classList.contains("cut")).toBe(true);
+    expect(td("C1").classList.contains("cut")).toBe(false);
+    select("D5:F9");
+    clipboard("paste", data);
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "move_range", params: { sheet: 0, range: "B1:B3", top_left: "D5" } }]);
+    expect(view().dataset.selection).toBe("D5:D7");
+    expect(view().dataset.active).toBe("D5");
+    expect(view().dataset.cut).toBe("");
+    expect(td("B2").textContent).toBe("");
+    expect(td("D6").textContent).toBe("4");
+    expect(btn("sheet-undo").title).toContain("移動儲存格");
+    // The cells were moved, so pasting again only inserts the text.
+    select("F1");
+    clipboard("paste", data);
+    await idle(2);
+    expect(server.edits[1]).toEqual([{ op: "set_range", params: { sheet: 0, top_left: "F1", rows: [[3], [4], [7]] } }]);
+  });
+
+  it("moves cells to another sheet", async () => {
+    await mount();
+    await ready();
+    select("A1");
+    const { data } = clipboard("cut");
+    tid("sheet-tab-2").click();
+    await vi.waitFor(() => expect(td("A1").textContent).toBe("second"));
+    expect(root.querySelector("td.cut")).toBeNull();
+    select("B2");
+    clipboard("paste", data);
+    await idle(1);
+    expect(server.edits[0]![0]!.params).toEqual({ sheet: 0, range: "A1", top_left: "B2", to_sheet: 2 });
+    expect(td("B2").textContent).toBe("名稱");
+  });
+
+  it("moves whole columns and rows only to the start of others", async () => {
+    await mount();
+    await ready();
+    select("B:B");
+    let { data } = clipboard("cut");
+    expect(data.get("text/plain")).toBe("3\n4\n7");
+    select("D2");
+    clipboard("paste", data);
+    expect(notices()).toContain("剪下的整欄只能貼到");
+    expect(server.edits).toHaveLength(0);
+    select("E:E");
+    clipboard("paste", data);
+    await idle(1);
+    expect(server.edits[0]![0]!.params).toEqual({ sheet: 0, range: "B:B", top_left: "E1" });
+    expect(view().dataset.selection).toBe("E:E");
+    select("1:1");
+    ({ data } = clipboard("cut"));
+    select("B5");
+    clipboard("paste", data);
+    expect(notices()).toContain("剪下的整列只能貼到");
+    select("F:F");
+    expect(clipboard("cut").data.size).toBe(0);
+    expect(notices()).toContain("沒有內容可剪下");
+    select("A1:B2");
+    ({ data } = clipboard("cut"));
+    select("A1048576");
+    clipboard("paste", data);
+    expect(notices()).toContain("超出工作表範圍");
+    expect(server.edits).toHaveLength(1);
+  });
+
+  it("forgets the cut on Esc, on a copy and after another change", async () => {
+    await mount();
+    await ready();
+    select("B3");
+    let { data } = clipboard("cut");
+    key(grid(), "Escape");
+    expect(view().dataset.cut).toBe("");
+    select("D3");
+    clipboard("paste", data);
+    await idle(1);
+    expect(server.edits[0]![0]!.op).toBe("set_range");
+    expect(td("B3").textContent).toBe("7");
+
+    select("B3");
+    clipboard("cut");
+    clipboard("copy");
+    expect(view().dataset.cut).toBe("");
+
+    ({ data } = clipboard("cut"));
+    key(grid(), "Delete");
+    await idle(2);
+    expect(view().dataset.cut).toBe("");
+
+    // Pasting where the cells already are changes nothing.
+    select("B1");
+    ({ data } = clipboard("cut"));
+    clipboard("paste", data);
+    expect(view().dataset.cut).toBe("");
+    expect(server.edits).toHaveLength(2);
+  });
+
+  it("keeps the cut when the server refuses the move and takes merged cells whole", async () => {
+    const sheets = defaultSheets();
+    sheets[0]!.merged = ["A5:B6"];
+    sheets[0]!.cells.set("A5", "合併");
+    await mount("xlsx", sheets);
+    await ready();
+    select("A5:B6");
+    const { data } = clipboard("cut");
+    expect(data.get("text/plain")).toBe("合併");
+    expect(view().dataset.cut).toBe("A5:B6");
+    server.failEdit = json({ error: { code: "invalid_operation", message: "Cannot overwrite part of the table" } }, 400);
+    select("D1");
+    clipboard("paste", data);
+    await vi.waitFor(() => expect(notices()).toContain("Cannot overwrite part"));
+    await vi.waitFor(() => expect(view().getAttribute("aria-busy")).toBe("false"));
+    expect(view().dataset.cut).toBe("A5:B6");
+    server.failEdit = null;
+    select("D9");
+    clipboard("paste", data);
+    await vi.waitFor(() => expect(server.edits).toHaveLength(2));
+    expect(server.edits[1]![0]!.params).toEqual({ sheet: 0, range: "A5:B6", top_left: "D9" });
+  });
+
+  it("reads cells that are not loaded before cutting them", async () => {
+    const sheets = defaultSheets();
+    sheets[0]!.cells.set("B500", 1);
+    await mount("xlsx", sheets);
+    await ready();
+    const writeText = vi.fn().mockRejectedValueOnce(new Error("denied")).mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      select("B:B");
+      clipboard("cut");
+      await vi.waitFor(() => expect(notices()).toContain("再按一次 Ctrl+X 完成剪下"));
+      expect(view().dataset.cut).toBe("");
+      expect(clipboard("cut").data.size).toBe(2);
+      expect(view().dataset.cut).toBe("B:B");
+      key(grid(), "Escape");
+      select("A1:B500");
+      clipboard("cut");
+      await vi.waitFor(() => expect(notices()).toContain("已剪下 A1:B500"));
+      select("D1");
+      clipboard("paste", plain(writeText.mock.calls.at(-1)![0] as string));
+      await idle(1);
+      expect(server.edits[0]![0]!.params).toEqual({ sheet: 0, range: "A1:B500", top_left: "D1" });
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 });

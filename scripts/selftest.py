@@ -500,6 +500,20 @@ def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
         "xlsx 貼上的公式隨位置調整相對參照",
         lambda: edit_keeps_results(t, paste, [15, 14]),
     )
+    # Data!A1:A4 moves to the other sheet with the formulas that sum it.
+    move = [
+        {
+            "op": "move_range",
+            "params": {"sheet": "Data", "range": "A1:A4", "top_left": "C5", "to_sheet": "Calc"},
+        },
+        {"op": "set_cell", "params": {"sheet": "Calc", "cell": "C5", "value": 2}},
+    ]
+    t.check(
+        "sheet.xlsx.move_references",
+        "試算表查詢",
+        "xlsx 剪下並移動到其他工作表後公式與具名範圍跟著移動",
+        lambda: edit_keeps_results(t, move, [16, 16]),
+    )
     # A new sheet that reuses a deleted sheet's name must not revive the old references.
     delete = [
         {"op": "delete_sheet", "params": {"sheet": "Data"}},

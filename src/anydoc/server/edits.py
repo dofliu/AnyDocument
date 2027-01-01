@@ -587,6 +587,13 @@ class _XlsxSetRange(_XlsxSheet):
         return rows
 
 
+class _XlsxMoveRange(_XlsxRange):
+    top_left: _CellRef = Field(description="Where the top-left cell goes.")
+    to_sheet: _Sheet | None = Field(
+        default=None, description="Sheet to move to (index or name); the same sheet if unset."
+    )
+
+
 _Title = Field(min_length=1, max_length=31)
 
 
@@ -1961,6 +1968,12 @@ _XLSX_OPERATIONS: tuple[tuple[str, str, type[BaseModel], _Apply], ...] = (
         "Clear values in a range (formatting kept).",
         _XlsxRange,
         _xlsx_call("clear_range", limit="cell_range"),
+    ),
+    (
+        "move_range",
+        "Move cells (cut and paste); references follow, those to overwritten cells are lost.",
+        _XlsxMoveRange,
+        _xlsx_call("move_range", limit="cell_range"),
     ),
     ("add_sheet", "Add an empty sheet.", _XlsxAddSheet, _xlsx_call("add_sheet")),
     ("delete_sheet", "Delete a sheet.", _XlsxTarget, _xlsx_call("delete_sheet")),

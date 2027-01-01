@@ -68,6 +68,7 @@ def test_xlsx_is_editable_and_lists_operations() -> None:
         "set_cell",
         "set_range",
         "clear_range",
+        "move_range",
         "add_sheet",
         "delete_sheet",
         "rename_sheet",
@@ -169,6 +170,31 @@ def test_set_range_rejects_an_unusable_source(tmp_path: Path) -> None:
     path = _xlsx(tmp_path)
     _invalid(path, _op("set_range", rows=[["=A1"]], source="A1:"), match="source")
     _invalid(path, _op("set_range", rows=[["=A1"]], source="A:B"), match="Invalid cell reference")
+
+
+def test_move_range(tmp_path: Path) -> None:
+    path = _xlsx(tmp_path)
+    _apply(
+        path,
+        _op("set_range", top_left="G1", rows=[[1], [2], ["=G1+G2"]]),
+        _op("set_font", range="G1", bold=True),
+        _op("add_sheet", title="另一頁"),
+    )
+    _apply(path, _op("move_range", range="G1:G2", top_left="B2", to_sheet="另一頁"))
+    wb = load_workbook(path)
+    assert wb["成績"]["G1"].value is None and wb["成績"]["G3"].value == "=另一頁!B2+另一頁!B3"
+    assert wb["另一頁"]["B2"].value == 1 and wb["另一頁"]["B2"].font.bold
+    _apply(path, _op("move_range", sheet="另一頁", range="B:B", top_left="D1"))
+    assert load_workbook(path)["成績"]["G3"].value == "=另一頁!D2+另一頁!D3"
+
+
+def test_move_range_is_validated(tmp_path: Path) -> None:
+    path = _xlsx(tmp_path)
+    _invalid(path, _op("move_range", range="A1"), match="top_left")
+    _invalid(path, _op("move_range", range="A1:", top_left="B1"), match="range")
+    _invalid(path, _op("move_range", range="A1:ZZ1000", top_left="B1"), match="spans more than")
+    _invalid(path, _op("move_range", range="A:B", top_left="C2"), match="does not fit")
+    _invalid(path, _op("move_range", range="A1", top_left="B1", to_sheet="無"), match="無")
 
 
 def test_set_range_limits_are_validated(tmp_path: Path) -> None:

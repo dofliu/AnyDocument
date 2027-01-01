@@ -483,3 +483,64 @@ test("copies a long column whose rows were never shown", async ({ page, context 
   await expect(page.getByTestId("spreadsheet")).toHaveAttribute("data-version", "1");
   expect(await serverCell(page, id, "D1501")).toMatchObject({ value: 1500 });
 });
+
+test("moves cut cells with their formatting and the formulas that use them", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const id = await upload(page, "品名,數量,單價\n蘋果,3,10\n香蕉,4,20\n", "xlsx");
+  const prepared = await page.request.post(`/api/docs/${id}/edit`, {
+    data: {
+      operations: [
+        { op: "set_range", params: { top_left: "D2", rows: [["=B2*C2"], ["=SUM(B2:C3)"]] } },
+        { op: "set_font", params: { range: "B2", bold: true } },
+        { op: "add_sheet", params: { title: "我的 表" } },
+      ],
+    },
+  });
+  expect(prepared.ok()).toBe(true);
+  await page.goto(`/#/docs/${id}/spreadsheet`);
+  const view = page.getByTestId("spreadsheet");
+  const done = async (version: number) => {
+    await expect(view).toHaveAttribute("data-version", String(version));
+    await expect(view).toHaveAttribute("aria-busy", "false");
+  };
+  const goTo = async (name: string) => {
+    await page.getByTestId("sheet-name-box").fill(name);
+    await page.getByTestId("sheet-name-box").press("Enter");
+  };
+  await expect(cell(page, 3, 4)).toHaveText("37");
+
+  await goTo("B2:C3");
+  await page.keyboard.press("Control+x");
+  await expect(view).toHaveAttribute("data-cut", "B2:C3");
+  await expect(cell(page, 2, 2)).toHaveClass(/cut/);
+  await goTo("F5");
+  await page.keyboard.press("Control+v");
+  await done(2);
+  await expect(view).toHaveAttribute("data-selection", "F5:G6");
+  await expect(cell(page, 5, 6)).toHaveClass(/bold/);
+  await expect(cell(page, 2, 2)).toHaveText("");
+  await expect(cell(page, 3, 4)).toHaveText("37");
+  expect(await serverCell(page, id, "D2")).toMatchObject({ formula: "=F5*G5" });
+  expect(await serverCell(page, id, "D3")).toMatchObject({ formula: "=SUM(F5:G6)" });
+
+  // To another sheet, over nothing; one undo brings everything back.
+  await page.keyboard.press("Control+x");
+  await page.getByTestId("sheet-tab-1").click();
+  await goTo("A1");
+  await page.keyboard.press("Control+v");
+  await done(3);
+  await expect(cell(page, 2, 2)).toHaveText("20");
+  expect(await serverCell(page, id, "D3")).toMatchObject({ formula: "=SUM('我的 表'!A1:B2)", value: 37 });
+  await page.getByTestId("sheet-undo").click();
+  await done(2);
+  expect(await serverCell(page, id, "D3")).toMatchObject({ formula: "=SUM(F5:G6)" });
+
+  // Overwriting a cell breaks the formulas that used it.
+  await page.getByTestId("sheet-tab-0").click();
+  await goTo("A1");
+  await page.keyboard.press("Control+x");
+  await goTo("F5");
+  await page.keyboard.press("Control+v");
+  await done(4); // version numbers are not reused
+  await expect(cell(page, 2, 4)).toHaveText("#REF!");
+});

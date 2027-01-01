@@ -17,9 +17,10 @@ off the sheet) raise ``ValueError`` before anything is changed.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Literal
 
 from openpyxl.cell.cell import Cell, MergedCell
@@ -882,11 +883,23 @@ def _rewrite_workbook(
         _rewrite_cells(sheet, own, rewrite)
         _rewrite_conditional_formats(sheet, own, rewrite)
         _rewrite_validations(sheet, own, rewrite)
+    _rewrite_shared(wb, rewrite)
+
+
+def _rewrite_shared(
+    wb: Any, rewrite: _Rewrite, special: Mapping[int, _Rewrite] = MappingProxyType({})
+) -> None:
+    """Apply ``rewrite`` to the formulas of tables, defined names and charts.
+
+    ``special`` holds other rewriters for some tables, by ``id()``.
+    """
+    for sheet in wb.worksheets:
         for table in sheet.tables.values():
+            change = special.get(id(table), rewrite)
             for column in table.tableColumns:
                 for formula in (column.calculatedColumnFormula, column.totalsRowFormula):
                     if formula is not None and formula.attr_text:
-                        formula.attr_text = rewrite(formula.attr_text, sheet.title)
+                        formula.attr_text = change(formula.attr_text, sheet.title)
     for names in [wb.defined_names, *(s.defined_names for s in wb.worksheets)]:
         for defined in names.values():
             if defined.attr_text:
@@ -919,20 +932,23 @@ def _rewrite_links(wb: Any, rewrite: Callable[[str], str]) -> None:
 def _rewrite_cells(sheet: Worksheet, shift: Shift | None, rewrite: _Rewrite) -> None:
     for cell in sheet._cells.values():
         value = cell.value
-        if isinstance(value, ArrayFormula):
-            if shift:
-                value.ref = shift.cell_range(value.ref) or value.ref
-            value.text = rewrite(value.text or "", sheet.title)
-        elif isinstance(value, DataTableFormula):
-            if shift:
-                value.ref = shift.cell_range(value.ref) or value.ref
-                for name in ("r1", "r2"):
-                    if getattr(value, name):
-                        setattr(value, name, shift.cell_range(getattr(value, name)) or REF_ERROR)
-        elif cell.data_type == "f" and isinstance(value, str):
-            new = rewrite(value, sheet.title)
-            if new != value:
-                cell.value = new
+        if shift and isinstance(value, ArrayFormula | DataTableFormula):
+            value.ref = shift.cell_range(value.ref) or value.ref
+            for name in ("r1", "r2") if isinstance(value, DataTableFormula) else ():
+                if getattr(value, name):
+                    setattr(value, name, shift.cell_range(getattr(value, name)) or REF_ERROR)
+        _rewrite_cell(cell, rewrite, sheet.title)
+
+
+def _rewrite_cell(cell: Any, rewrite: _Rewrite, home: str) -> None:
+    """Apply ``rewrite`` to the formula of a cell, if it has one."""
+    value = cell.value
+    if isinstance(value, ArrayFormula):
+        value.text = rewrite(value.text or "", home)
+    elif cell.data_type == "f" and isinstance(value, str):
+        new = rewrite(value, home)
+        if new != value:
+            cell.value = new
 
 
 def _anchored(
@@ -977,6 +993,18 @@ def _shift_ranges(ranges: MultiCellRange, shift: Shift) -> MultiCellRange:
     return MultiCellRange([CellRange(ref) for ref in moved if ref])
 
 
+def _rewrite_rule(rule: Any, apply: Callable[[str], str]) -> None:
+    """Apply ``apply`` to the formulas of a conditional formatting rule."""
+    rule.formula = [apply(str(f)) for f in rule.formula or ()]
+    for scale in (rule.colorScale, rule.dataBar, rule.iconSet):
+        for point in scale.cfvo if scale is not None else ():
+            if isinstance(point.val, str):
+                value = apply(point.val)
+                if REF_ERROR in value:
+                    point.type = "formula"  # other types only accept a reference
+                point.val = value
+
+
 def _rewrite_conditional_formats(sheet: Any, shift: Shift | None, rewrite: _Rewrite) -> None:
     formats = sheet.conditional_formatting
     old = list(formats._cf_rules.items())
@@ -991,14 +1019,7 @@ def _rewrite_conditional_formats(sheet: Any, shift: Shift | None, rewrite: _Rewr
             else lambda text: rewrite(text, sheet.title)
         )
         for rule in rules:
-            rule.formula = [apply(str(f)) for f in rule.formula or ()]
-            for scale in (rule.colorScale, rule.dataBar, rule.iconSet):
-                for point in scale.cfvo if scale is not None else ():
-                    if isinstance(point.val, str):
-                        value = apply(point.val)
-                        if REF_ERROR in value:
-                            point.type = "formula"  # other types only accept a reference
-                        point.val = value
+            _rewrite_rule(rule, apply)
         moved = ConditionalFormatting(sqref, pivot=cf.pivot, cfRule=rules)
         formats._cf_rules.setdefault(moved, []).extend(rules)
 

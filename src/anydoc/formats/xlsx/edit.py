@@ -12,6 +12,7 @@ from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
 from openpyxl.worksheet.cell_range import CellRange
 from openpyxl.worksheet.worksheet import Worksheet
 
+from anydoc.formats.xlsx.move import move_cells
 from anydoc.formats.xlsx.structure import (
     delete_references,
     rename_references,
@@ -172,6 +173,25 @@ def clear_range(ws: Worksheet, cell_range: str) -> int:
                 n += 1
             cell.value = None
     return n
+
+
+_SPAN = re.compile(r"[A-Z]{1,3}:[A-Z]{1,3}|[1-9]\d*:[1-9]\d*")
+
+
+def move_range(ws: Worksheet, cell_range: str, top_left: str, dest: Worksheet | None = None) -> str:
+    """Move cells to ``top_left`` (of sheet ``dest``), as with cut and paste; return the new range.
+
+    ``cell_range`` may be whole columns (``A:B``) or rows (``1:2``). Values and formatting
+    move, all references to the cells follow, and references to overwritten cells become
+    ``#REF!``. See :mod:`anydoc.formats.xlsx.move`.
+    """
+    ref = cell_range.strip().upper().replace("$", "")
+    if not _SPAN.fullmatch(ref):
+        ref = _norm(ref)
+    corner = _norm(top_left)
+    if ":" in corner:
+        raise ValueError(f"Invalid cell reference: {top_left!r}")
+    return move_cells(ws, ref, dest if dest is not None else ws, corner)
 
 
 def merge_cells(ws: Worksheet, cell_range: str) -> str:

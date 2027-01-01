@@ -1,7 +1,7 @@
 /**
- * Copy and paste of the spreadsheet view (T113f), free of DOM access: cells as tab
+ * Copy, cut and paste of the spreadsheet view (T113f, T113g), free of DOM access: cells as tab
  * separated text (the clipboard format shared by spreadsheet applications), and the
- * `set_range` operations that paste them.
+ * `set_range` operations that paste them. Cut cells are moved by the server (`move_range`).
  *
  * Copied cells are also remembered in this module, because text carries neither formulas
  * nor types. The clipboard gets the id of the remembered copy ({@link CLIP_TYPE}), so
@@ -18,6 +18,7 @@ import {
   parseInput,
   rangeName,
   rangeSize,
+  type CellPos,
   type CellRange,
   type CellValue,
 } from "./spreadsheet-model";
@@ -49,6 +50,11 @@ let remembered: Clip | null = null;
 /** Make `clip` the copy that {@link copiedCells} finds. */
 export function rememberClip(clip: Clip): void {
   remembered = clip;
+}
+
+/** Forget the remembered copy; its text on the clipboard is then like any other text. */
+export function forgetClip(): void {
+  remembered = null;
 }
 
 /** The remembered copy when the clipboard (its {@link CLIP_TYPE} and text) still holds it. */
@@ -205,4 +211,36 @@ export function pasteOperations(sheet: number, block: PasteBlock, target: CellRa
     done += count;
   }
   return out;
+}
+
+/** Cells to move with the next paste; whole rows/columns reach to the end of the sheet. */
+export interface CutCells {
+  sheet: number;
+  range: CellRange;
+}
+
+/** Where `range` is once its top-left cell is at `to`. */
+export function movedRange(range: CellRange, to: CellPos): CellRange {
+  return { top: to.row, left: to.col, bottom: to.row + range.bottom - range.top, right: to.col + range.right - range.left };
+}
+
+/** Why cut cells cannot be moved to `to` (a message for the user), or null when they can. */
+export function moveProblem({ range }: CutCells, to: CellPos): string | null {
+  if (range.top === 1 && range.bottom === MAX_ROW && to.row !== 1) return "剪下的整欄只能貼到整欄或第 1 列的儲存格";
+  if (range.left === 1 && range.right === MAX_COLUMN && to.col !== 1) return "剪下的整列只能貼到整列或 A 欄的儲存格";
+  const { bottom, right } = movedRange(range, to);
+  return bottom > MAX_ROW || right > MAX_COLUMN ? "貼上的內容超出工作表範圍" : null;
+}
+
+/** The operation that moves cut cells to `to` on sheet `sheet`. */
+export function moveOperation(cut: CutCells, sheet: number, to: CellPos): EditOperation {
+  return {
+    op: "move_range",
+    params: {
+      sheet: cut.sheet,
+      range: rangeName(cut.range),
+      top_left: cellName(to),
+      ...(sheet !== cut.sheet && { to_sheet: sheet }),
+    },
+  };
 }

@@ -2,7 +2,7 @@
  * Spreadsheet view (T113): a virtualised cell grid with column/row headers, sheet
  * tabs (add, rename, copy, move, delete), a name box and formula bar, cell editing,
  * a formatting toolbar, column and row resizing, merged cells, frozen panes,
- * inserting/deleting/hiding rows and columns (context menu), copy and paste, and undo/redo.
+ * inserting/deleting/hiding rows and columns (context menu), copying and moving cells, and undo/redo.
  *
  * Cells come from `GET /docs/{id}/cells` in blocks of rows; sheets from
  * `GET /docs/{id}/sheets`. Editing (XLSX only) sends operations such as `set_cell`,
@@ -18,14 +18,19 @@ import {
   CLIP_TYPE,
   clipBlock,
   copiedCells,
+  forgetClip,
   makeClip,
   MAX_CLIP_CELLS,
+  moveOperation,
+  moveProblem,
+  movedRange,
   pasteOperations,
   pasteProblem,
   pasteRange,
   rememberClip,
   textBlock,
   type Clip,
+  type CutCells,
 } from "../spreadsheet-clipboard";
 import {
   alignmentOf,
@@ -102,6 +107,7 @@ const MIN_SCROLL_WIDTH = 100;
 const OPERATION_LABELS: Readonly<Record<string, string>> = {
   set_cell: "編輯儲存格",
   set_range: "寫入範圍",
+  move_range: "移動儲存格",
   clear_range: "清除內容",
   add_sheet: "新增工作表",
   rename_sheet: "重新命名工作表",
@@ -158,6 +164,8 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   let loaded = new Set<number>();
   /** Cells read for a copy that the browser did not let us finish; the next Ctrl+C takes them. */
   let prepared: { generation: number; clip: Clip } | null = null;
+  /** Cells that the next paste moves here; any other change of the document cancels it. */
+  let cut: (CutCells & { clip: string }) | null = null;
   let editing: { pos: CellPos; mode: EditMode } | null = null;
   let barEditing = false;
   let dragging: "cells" | "rows" | "cols" | null = null;
@@ -466,6 +474,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     const on = inRange(range, pos);
     td.classList.toggle("selected", on);
     td.classList.toggle("active", pos.row === cursor.row && pos.col === cursor.col);
+    td.classList.toggle("cut", cut !== null && cut.sheet === sheetIndex && inRange(cut.range, pos));
     td.setAttribute("aria-selected", String(on));
   }
 
@@ -591,6 +600,8 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
       const held = wanted.rows === frozen.rows && wanted.columns === frozen.columns;
       parts.push(`${paneText(wanted.rows, wanted.columns)}${held ? "" : "（超出畫面，未全部固定）"}`);
     }
+    if (cut) parts.push(`已剪下 ${rangeName(cut.range)}（貼上時移動，Esc 取消）`);
+    root.dataset.cut = cut ? rangeName(cut.range) : "";
     statusText.textContent = current ? parts.join("｜") : "";
     root.dataset.frozen = current?.freeze_panes ?? "";
     root.dataset.sheet = String(sheetIndex);
@@ -735,6 +746,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   async function run(action: () => Promise<unknown>, open?: number): Promise<void> {
     if (busy || disposed) return;
     busy = true;
+    setCut(null);
     closeMenu();
     updateControls();
     try {
@@ -1176,28 +1188,50 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     return range;
   }
 
-  const onCopy = (event: ClipboardEvent) => {
-    if (!gridHasFocus() || sheets.length === 0) return;
+  function setCut(next: typeof cut): void {
+    if (cut === next) return;
+    cut = next;
+    refreshMarks();
+    updateControls();
+  }
+
+  /** Remember what is on the clipboard now; with `moves` the next paste moves those cells. */
+  function keepClip(clip: Clip, moves: CutCells | null): void {
+    rememberClip(clip);
+    setCut(moves && { ...moves, clip: clip.id });
+  }
+
+  /** Ctrl+C and, with `moves`, Ctrl+X: the cells change only when they are pasted. */
+  function takeCells(event: ClipboardEvent, moves: CutCells | null): void {
     event.preventDefault();
+    const verb = moves ? "剪下" : "複製";
     const range = copyRange();
     if (!range) {
-      ctx.notify("選取範圍沒有內容可複製");
+      ctx.notify(`選取範圍沒有內容可${verb}`);
       return;
     }
     if (rangeSize(range) > MAX_CLIP_CELLS) {
-      ctx.notify(`一次最多複製 ${MAX_CLIP_CELLS.toLocaleString("en-US")} 個儲存格`, "error");
+      ctx.notify(`一次最多${verb} ${MAX_CLIP_CELLS.toLocaleString("en-US")} 個儲存格`, "error");
       return;
     }
     let clip: Clip | null = null;
     if (prepared?.generation === generation && rangeName(prepared.clip.range) === rangeName(range)) clip = { ...prepared.clip, textOnly: false };
     else if (range.right <= extent.columns && rowsLoaded(range)) clip = makeClip(doc.id, range, cells);
     if (!clip) {
-      void copyLater(range);
+      void takeLater(range, moves);
       return;
     }
     event.clipboardData?.setData("text/plain", clip.text);
     event.clipboardData?.setData(CLIP_TYPE, clip.id);
-    rememberClip(clip);
+    keepClip(clip, moves);
+  }
+
+  const onCopy = (event: ClipboardEvent) => {
+    if (gridHasFocus() && sheets.length > 0) takeCells(event, null);
+  };
+
+  const onCut = (event: ClipboardEvent) => {
+    if (gridHasFocus() && editable && !busy) takeCells(event, { sheet: sheetIndex, range: selected() });
   };
 
   function rowsLoaded(range: CellRange): boolean {
@@ -1205,8 +1239,9 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     return true;
   }
 
-  /** Copy cells that are not loaded yet: read them first, then write the clipboard. */
-  async function copyLater(range: CellRange): Promise<void> {
+  /** Take cells that are not loaded yet: read them first, then write the clipboard. */
+  async function takeLater(range: CellRange, moves: CutCells | null): Promise<void> {
+    const [verb, keys] = moves ? ["剪下", "Ctrl+X"] : ["複製", "Ctrl+C"];
     const gen = generation;
     try {
       const corners = [cellName({ row: range.top, col: range.left }), cellName({ row: range.bottom, col: range.right })];
@@ -1216,16 +1251,18 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
       try {
         await navigator.clipboard.writeText(clip.text);
       } catch {
-        // Not allowed (any more), or no secure context: the event of another Ctrl+C will do.
+        // Not allowed (any more), or no secure context: the event of another key press will do.
         if (disposed || gen !== generation) return;
         prepared = { generation, clip };
-        ctx.notify("資料已載入，請再按一次 Ctrl+C 完成複製");
+        ctx.notify(`資料已載入，請再按一次 ${keys} 完成${verb}`);
         return;
       }
-      rememberClip(clip);
-      if (!disposed) ctx.notify(`已複製 ${rangeName(range)}`);
+      // The cells may have changed meanwhile; then they are pasted as they were.
+      if (disposed || gen !== generation) rememberClip(clip);
+      else keepClip(clip, moves);
+      if (!disposed) ctx.notify(`已${verb} ${rangeName(range)}`);
     } catch (error) {
-      if (!disposed) ctx.notify(`無法複製：${describeError(error)}`, "error");
+      if (!disposed) ctx.notify(`無法${verb}：${describeError(error)}`, "error");
     }
   }
 
@@ -1237,6 +1274,10 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     const clip = copiedCells(event.clipboardData?.getData(CLIP_TYPE) ?? "", text);
     if (!clip && text === "") {
       ctx.notify("剪貼簿沒有可貼上的文字");
+      return;
+    }
+    if (clip && cut?.clip === clip.id) {
+      moveCut(cut);
       return;
     }
     const block = clip ? clipBlock(clip, doc.id) : textBlock(text);
@@ -1253,12 +1294,32 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     });
   };
 
-  /** Moving cells must also move the references to them (T113g), so nothing is cut yet. */
-  const onCut = (event: ClipboardEvent) => {
-    if (!gridHasFocus() || !editable) return;
-    event.preventDefault();
-    ctx.notify("尚不支援剪下儲存格，請改用複製、貼上後再清除原內容");
-  };
+  /** Move the cells that were cut to the selection; everything that refers to them follows. */
+  function moveCut(moved: NonNullable<typeof cut>): void {
+    const { top, left } = selected();
+    const problem = moveProblem(moved, { row: top, col: left });
+    if (problem) {
+      ctx.notify(problem, "error");
+      return;
+    }
+    if (moved.sheet === sheetIndex && moved.range.top === top && moved.range.left === left) {
+      setCut(null);
+      return;
+    }
+    const target = movedRange(moved.range, { row: top, col: left });
+    void run(async () => {
+      try {
+        await ctx.api.edit(doc.id, [moveOperation(moved, sheetIndex, { row: top, col: left })]);
+      } catch (error) {
+        cut = moved; // refused: the cells can still be pasted elsewhere
+        throw error;
+      }
+      // They are no longer where they were copied from: pasting again inserts their text.
+      forgetClip();
+      selection = parseSelection(rangeName(target))!;
+      if (!selection.span) selection = { anchor: selection.focus, focus: selection.anchor };
+    });
+  }
 
   // On the document: without a text selection browsers do not agree on the target.
   document.addEventListener("copy", onCopy);
@@ -1550,6 +1611,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     else if (key.key === "Enter") move(key.shiftKey ? -1 : 1, 0, false);
     else if (key.key === "F2") startEdit("edit");
     else if (key.key === "Delete" || key.key === "Backspace") clearSelection();
+    else if (key.key === "Escape" && cut) setCut(null);
     else if (key.key === "Escape") setSelection(selectCell(selection.focus), false);
     else if (!mod && !key.altKey && key.key.length === 1 && editable) startEdit("enter", key.key);
     else handled = false;
