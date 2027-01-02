@@ -25,6 +25,10 @@
 - [x] **T205 轉換測試依賴執行順序**：先執行 `tests/unit/core` 再執行 `tests/unit/server/test_conversions.py`、`test_conversion_parts.py`（例如 `pytest tests/unit/core tests/unit/server/test_conversions.py tests/unit/server/test_conversion_parts.py`）會有 5 項失敗，內建轉換器查不到（`No conversion path from csv to json`）；單獨執行 `test_conversions.py` 或完整套件的預設順序則通過。影響：無法只跑部分測試或平行分組執行，也可能掩蓋 `load_builtin_converters` 的載入狀態問題（`_loaded` 旗標與轉換圖內容不一致）。驗收：上述指令通過，且各測試檔可獨立及任意順序執行。自我測試不執行 pytest，故無對應 selftest 檢查。相依：T031（由 2026-12-27 執行 T204 時發現）
   - 完成（2026-12-28）：`load_builtin_converters` 改以轉換圖的實際內容判斷並補齊缺少的內建轉換器（移除 `_loaded` 旗標），在暫存圖註冊完成後於鎖內一次加入，並行首次載入不會看到半成品；測試樣本改由各 pytest 行程與自我測試各自產生於獨立目錄，可平行分組執行。
 
+- [ ] **T206 首次並行渲染 DXF 回 HTTP 500**：伺服器啟動後第一批 DXF/DWG 渲染請求同時到達時（檢視器會同時載入頁面與縮圖），部分 `GET /docs/{id}/render/{part}` 回 500，例外為 `AttributeError: cmap`、`TTLibError: illegal use of getGlyphOrder()` 或 `table__g_l_y_f` 缺少 `glyphs`，發生於 ezdxf/fontTools 建立字型快取（`anydoc.formats.dxf.fonts._create_cache` → `TTFontRenderer`）。影響：檢視器顯示「無法渲染」，重新整理後正常；字型載入後不再發生。推測原因：多執行緒共用同一個延遲載入的 `TTFont`，需以鎖保護字型快取的建立（並確認轉換與縮圖路徑也受保護）。重現：15 個全新行程各以 6 執行緒送出 30 個並行渲染請求，4 個行程出現失敗（需為冷啟動，`quality.concurrent_render` 在已暖機的伺服器上測不到）。執行時新增冷啟動的自我測試 `quality.dxf_cold_render`（重複多個全新行程以提高偵測率）與固定時序的回歸測試。相依：T101, T201（2027-01-02 錄製功能展示影片時發現）
+
+- [ ] **T207 DXF 新增標註時數值可能放大 100 倍**：未指定 `style` 時，新增標註採用圖檔的目前標註樣式（`$DIMSTYLE`）；以 `ezdxf.new(setup=True)` 產生的圖檔目前樣式為 `EZDXF`（`dimlfac`=100，供公尺圖面標註公分），因此毫米圖面中長度 200 的線標成 `20000`、直徑 64 標成 `Ø6400`，改用 `style: "Standard"` 則正確。採用目前樣式本身與 CAD 軟體一致，執行時需先決定處理方式：至少在新增標註的結果與 `/entities` 提供 `dimlfac`（顯示倍率），並評估樣式倍率與 `$INSUNITS` 不符時提出警告或提供倍率覆寫；不得改變使用者圖檔中刻意設定的倍率。自我測試新增 `quality.dxf_dimension_scale`。相依：T085, T107b（2027-01-02 錄製功能展示影片時發現）
+
 ## Phase 0 — 專案基礎
 
 - [x] **T001 專案骨架**
