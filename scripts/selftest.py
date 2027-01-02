@@ -385,6 +385,30 @@ def edit_keeps_results(t: Any, operations: list[dict[str, Any]], expected: list[
     return f"results {found}"
 
 
+def copied_formats(t: Any) -> str:
+    """Copy a bold merged cell and a percentage to the other sheet, as pasting does."""
+    doc_id = t.upload("formats.xlsx", linked_workbook())["id"]
+    operations = [
+        ("set_font", {"sheet": "Data", "range": "A1", "bold": True}),
+        ("set_number_format", {"sheet": "Data", "range": "A2", "format": "0%"}),
+        ("merge_cells", {"sheet": "Data", "range": "A1:B1"}),
+        ("copy_formats", {"sheet": "Data", "range": "A1:B2", "to": "D5", "to_sheet": "Calc"}),
+        ("set_range", {"sheet": "Calc", "top_left": "D5", "rows": [["x", None], [0.5, None]]}),
+    ]
+    try:
+        body = {"operations": [{"op": op, "params": params} for op, params in operations]}
+        t.client.post(f"/docs/{doc_id}/edit", json=body).raise_for_status()
+        sheets = t.get_json(f"/docs/{doc_id}/sheets")["sheets"]
+        cells = t.get_json(f"/docs/{doc_id}/cells", sheet="Calc", range="D5:D6", styles="true")
+    finally:
+        t.client.delete(f"/docs/{doc_id}")
+    merged = next(s["merged"] for s in sheets if s["name"] == "Calc")
+    title, share = cells["cells"]
+    found = merged, title["bold"], share["number_format"]
+    expect(found == (["D5:E5"], True, "0%"), f"unexpected formatting {found}")
+    return f"merged {merged}"
+
+
 def layout_edits(t: Any) -> str:
     """Freeze twice, hide a tall row and every column from D on, and show them again."""
     doc_id = t.upload("layout.xlsx", linked_workbook())["id"]
@@ -499,6 +523,12 @@ def check_sheets(t: SelfTest, ids: dict[str, str]) -> None:
         "試算表查詢",
         "xlsx 貼上的公式隨位置調整相對參照",
         lambda: edit_keeps_results(t, paste, [15, 14]),
+    )
+    t.check(
+        "sheet.xlsx.copy_formats",
+        "試算表查詢",
+        "xlsx 貼上時帶入字型、數值格式與合併儲存格",
+        lambda: copied_formats(t),
     )
     # Data!A1:A4 moves to the other sheet with the formulas that sum it.
     move = [

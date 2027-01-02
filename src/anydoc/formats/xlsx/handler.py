@@ -217,6 +217,23 @@ class XlsxDocument:
         self._touch()
         return result
 
+    def copy_formats(
+        self,
+        sheet: int | str,
+        cell_range: str,
+        to: str,
+        to_sheet: int | str | None = None,
+    ) -> str:
+        """Copy cell styles and merged ranges, but no values; return the range formatted.
+
+        ``to`` (on ``to_sheet``) is the new top-left cell, or a range to fill that holds
+        ``cell_range`` a whole number of times.
+        """
+        dest = self._sheet(to_sheet) if to_sheet is not None else None
+        result = _edit.copy_formats(self._sheet(sheet), cell_range, to, dest)
+        self._touch()
+        return result
+
     def add_sheet(self, title: str, index: int | None = None) -> int:
         """Add an empty sheet and return its index."""
         ws = _edit.add_sheet(self._wb, title, index)

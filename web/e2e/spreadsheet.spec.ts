@@ -544,3 +544,83 @@ test("moves cut cells with their formatting and the formulas that use them", asy
   await done(4); // version numbers are not reused
   await expect(cell(page, 2, 4)).toHaveText("#REF!");
 });
+
+test("pastes formatting and merged cells, or values only", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const id = await upload(page, "品名,比例\n蘋果,0.25\n香蕉,0.5\n", "xlsx");
+  const prepared = await page.request.post(`/api/docs/${id}/edit`, {
+    data: {
+      operations: [
+        { op: "set_range", params: { top_left: "A5", rows: [["合計", null], ["平均", "=B2+B3"]] } },
+        { op: "merge_cells", params: { range: "A5:B5" } },
+        { op: "set_font", params: { range: "A5", bold: true } },
+        { op: "set_fill", params: { range: "B6", color: "FFFF00" } },
+        { op: "set_number_format", params: { range: "B6", format: "0%" } },
+        { op: "add_sheet", params: { title: "我的 表" } },
+      ],
+    },
+  });
+  expect(prepared.ok()).toBe(true);
+  await page.goto(`/#/docs/${id}/spreadsheet`);
+  const view = page.getByTestId("spreadsheet");
+  const done = async (version: number) => {
+    await expect(view).toHaveAttribute("data-version", String(version));
+    await expect(view).toHaveAttribute("aria-busy", "false");
+  };
+  const goTo = async (name: string) => {
+    await page.getByTestId("sheet-name-box").fill(name);
+    await page.getByTestId("sheet-name-box").press("Enter");
+  };
+  const yellow = "rgb(255, 255, 0)";
+  await expect(cell(page, 6, 2)).toHaveText("75%");
+
+  // Formulas, formatting and the merged cells arrive together, as one step.
+  await goTo("A5:B6");
+  await page.keyboard.press("Control+c");
+  await goTo("D5");
+  await page.keyboard.press("Control+v");
+  await done(2);
+  await expect(cell(page, 5, 4)).toHaveAttribute("colspan", "2");
+  await expect(cell(page, 5, 4)).toHaveClass(/bold/);
+  await expect(cell(page, 6, 5)).toHaveCSS("background-color", yellow);
+  expect(await serverCell(page, id, "E6")).toMatchObject({ formula: "=E2+E3", number_format: "0%" });
+  await page.keyboard.press("Control+z");
+  await done(1);
+  await expect(cell(page, 5, 5)).toBeVisible();
+
+  // Values only: the result, in the formatting of the target.
+  await goTo("D8");
+  await page.keyboard.press("Control+Shift+V");
+  await done(3); // version numbers are not reused
+  await expect(cell(page, 9, 5)).toHaveText("0.75");
+  await expect(cell(page, 9, 5)).not.toHaveCSS("background-color", yellow);
+  expect(await serverCell(page, id, "E9")).toMatchObject({ value: 0.75, formula: null });
+
+  // The same from the menu.
+  await cell(page, 11, 4).click({ button: "right" });
+  await page.getByTestId("cell-menu-paste-values").click();
+  await done(4);
+  await expect(cell(page, 12, 5)).toHaveText("0.75");
+
+  // One merged cell, to another sheet.
+  await cell(page, 5, 1).click();
+  await page.keyboard.press("Control+c");
+  await page.getByTestId("sheet-tab-1").click();
+  await goTo("B2");
+  await page.keyboard.press("Control+v");
+  await done(5);
+  await expect(cell(page, 2, 2)).toHaveText("合計");
+  await expect(cell(page, 2, 2)).toHaveAttribute("colspan", "2");
+
+  // Once rows were inserted the formatting can no longer be found.
+  await page.getByTestId("sheet-tab-0").click();
+  await page.locator("th.row-head").first().click({ button: "right" });
+  await page.getByTestId("cell-menu-insert-rows").click();
+  await done(6);
+  await goTo("G1");
+  await page.keyboard.press("Control+v");
+  await done(7);
+  await expect(page.getByText("只貼上內容，不含格式")).toBeVisible();
+  await expect(cell(page, 1, 7)).toHaveText("合計");
+  await expect(cell(page, 1, 7)).not.toHaveClass(/bold/);
+});

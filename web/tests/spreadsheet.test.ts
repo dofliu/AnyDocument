@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mountApp, type MountedApp } from "../src/app";
 import { ApiKeyStore } from "../src/config";
-import { cellName, columnIndex, columnLetter, inRange, intersects, parseCellName, parseRange, parseSelection, rangeOf } from "../src/spreadsheet-model";
+import { cellName, columnIndex, columnLetter, inRange, intersects, parseCellName, parseRange, parseSelection, rangeName, rangeOf } from "../src/spreadsheet-model";
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -74,7 +74,8 @@ class FakeServer {
       this.sheets.splice(op.params.index as number, 0, { name: op.params.title as string, cells: new Map() });
       return;
     }
-    const at = op.params.sheet as number;
+    const named = op.params.sheet as number | string;
+    const at = typeof named === "string" ? this.sheets.findIndex((s) => s.name === named) : named;
     const sheet = this.sheets[at]!;
     const style = (values: Record<string, unknown>) => {
       const used = this.extent(sheet);
@@ -126,6 +127,25 @@ class FakeServer {
           else sheet.cells.set(name, value);
         }),
       );
+    } else if (op.op === "copy_formats") {
+      const from = parseRange(op.params.range as string)!;
+      const to = parseRange(op.params.to as string)!;
+      const target = this.sheets[op.params.to_sheet as number]!;
+      const [height, width] = [from.bottom - from.top + 1, from.right - from.left + 1];
+      const styles = new Map(sheet.styles);
+      const merged = (sheet.merged ?? []).map((ref) => parseRange(ref)!).filter((m) => inRange(from, { row: m.top, col: m.left }));
+      target.styles ??= new Map();
+      target.merged = (target.merged ?? []).filter((ref) => !intersects(parseRange(ref)!, to));
+      for (let row = to.top; row <= to.bottom; row++) {
+        for (let col = to.left; col <= to.right; col++) {
+          const [r, c] = [(row - to.top) % height, (col - to.left) % width];
+          const style = styles.get(cellName({ row: from.top + r, col: from.left + c }));
+          if (style) target.styles.set(cellName({ row, col }), style);
+          else target.styles.delete(cellName({ row, col }));
+          const merge = merged.find((m) => m.top === from.top + r && m.left === from.left + c);
+          if (merge) target.merged.push(rangeName({ top: row, left: col, bottom: row + merge.bottom - merge.top, right: col + merge.right - merge.left }));
+        }
+      }
     } else if (op.op === "move_range") {
       // Cells only: the references are the business of the real server.
       const from = rangeOf(parseSelection(op.params.range as string)!);
@@ -262,7 +282,7 @@ class FakeServer {
         can_undo: this.undoStack.length > 0,
         can_redo: this.redoStack.length > 0,
         undo: this.undoStack.map(entry),
-        redo: this.redoStack.map(entry),
+        redo: this.redoStack.map((s, i) => ({ ...entry(s, i), version: this.version + this.redoStack.length - i })),
       });
     }
     if (url.endsWith("/docs/x1/edit") && method === "POST") {
@@ -1066,7 +1086,7 @@ describe("inserting, deleting and merging", () => {
     await ready();
     mouse(rowHead(2), "contextmenu", { button: 2 });
     expect(view().dataset.selection).toBe("2:2");
-    expect(menuText()).toEqual(["在上方插入 1 列", "刪除 1 列", "隱藏 1 列"]);
+    expect(menuText()).toEqual(["在上方插入 1 列", "刪除 1 列", "隱藏 1 列", "只貼上值 (Ctrl+Shift+V)"]);
     tid("cell-menu-insert-rows").click();
     await idle(1);
     expect(server.edits[0]).toEqual([{ op: "insert_rows", params: { sheet: 0, at: 2, amount: 1 } }]);
@@ -1078,7 +1098,7 @@ describe("inserting, deleting and merging", () => {
     mouse(rowHead(2), "mousedown", { shiftKey: true });
     mouse(rowHead(2), "contextmenu", { button: 2 });
     expect(view().dataset.selection).toBe("1:2");
-    expect(menuText()).toEqual(["在上方插入 2 列", "刪除 2 列", "隱藏 2 列"]);
+    expect(menuText()).toEqual(["在上方插入 2 列", "刪除 2 列", "隱藏 2 列", "只貼上值 (Ctrl+Shift+V)"]);
     tid("cell-menu-delete-rows").click();
     await idle(2);
     expect(server.edits[1]).toEqual([{ op: "delete_rows", params: { sheet: 0, at: 1, amount: 2 } }]);
@@ -1094,7 +1114,7 @@ describe("inserting, deleting and merging", () => {
     mouse(head(1), "mousedown");
     mouse(head(2), "contextmenu", { button: 2 });
     expect(view().dataset.selection).toBe("B:B");
-    expect(menuText()).toEqual(["在左側插入 1 欄", "刪除 1 欄", "隱藏 1 欄"]);
+    expect(menuText()).toEqual(["在左側插入 1 欄", "刪除 1 欄", "隱藏 1 欄", "只貼上值 (Ctrl+Shift+V)"]);
     tid("cell-menu-insert-cols").click();
     await idle(1);
     expect(server.edits[0]).toEqual([{ op: "insert_cols", params: { sheet: 0, at: "B", amount: 1 } }]);
@@ -1110,10 +1130,10 @@ describe("inserting, deleting and merging", () => {
     mouse(td("B2"), "mousedown");
     mouse(td("C3"), "mousedown", { shiftKey: true });
     mouse(td("C3"), "contextmenu", { button: 2 });
-    expect(menuText()).toEqual(["在上方插入 2 列", "刪除 2 列", "在左側插入 2 欄", "刪除 2 欄", "合併儲存格"]);
+    expect(menuText()).toEqual(["在上方插入 2 列", "刪除 2 列", "在左側插入 2 欄", "刪除 2 欄", "合併儲存格", "只貼上值 (Ctrl+Shift+V)"]);
     expect(document.activeElement).toBe(tid("cell-menu-insert-rows"));
     key(tid("cell-menu"), "ArrowUp");
-    expect(document.activeElement).toBe(tid("cell-menu-merge"));
+    expect(document.activeElement).toBe(tid("cell-menu-paste-values"));
     key(tid("cell-menu"), "Escape");
     expect(root.querySelector('[data-testid="cell-menu"]')).toBeNull();
     expect(document.activeElement).toBe(grid());
@@ -1122,7 +1142,7 @@ describe("inserting, deleting and merging", () => {
     mouse(document.body, "mousedown");
     expect(root.querySelector('[data-testid="cell-menu"]')).toBeNull();
     mouse(grid(), "contextmenu", { button: 0 });
-    expect(menuText()).toHaveLength(4); // one cell cannot be merged
+    expect(menuText()).toHaveLength(5); // one cell cannot be merged
     expect(server.edits).toEqual([]);
   });
 
@@ -1497,6 +1517,7 @@ describe("row heights, hidden rows and columns, frozen panes", () => {
     clipboard("paste", data);
     await idle(1);
     expect(server.edits[0]).toEqual([
+      { op: "copy_formats", params: { sheet: "資料", range: "B1:C3", to: "D5:E7", to_sheet: 0 } },
       { op: "set_range", params: { sheet: 0, top_left: "D5", rows: [[3, true], [4, null], ["=B1+B2", null]], source: "B1:C3" } },
     ]);
     expect(view().dataset.selection).toBe("D5:E7");
@@ -1517,12 +1538,12 @@ describe("row heights, hidden rows and columns, frozen panes", () => {
     select("D1:E2");
     clipboard("paste", data);
     await idle(1);
-    expect(server.edits[0]![0]!.params).toMatchObject({ top_left: "D1", rows: [["=B1+B2", "=B1+B2"], ["=B1+B2", "=B1+B2"]], source: "B3" });
+    expect(server.edits[0]![1]!.params).toMatchObject({ top_left: "D1", rows: [["=B1+B2", "=B1+B2"], ["=B1+B2", "=B1+B2"]], source: "B3" });
     // Whole columns are pasted into once.
     select("H:I");
     clipboard("paste", data);
     await idle(2);
-    expect(server.edits[1]![0]!.params.rows).toEqual([["=B1+B2"]]);
+    expect(server.edits[1]![1]!.params.rows).toEqual([["=B1+B2"]]);
   });
 
   it("copies whole columns up to the used range and says when there is nothing", async () => {
@@ -1575,7 +1596,7 @@ describe("row heights, hidden rows and columns, frozen panes", () => {
       select("D1");
       clipboard("paste", plain(text.replace(/\n/g, "\r\n")));
       await idle(1);
-      expect(server.edits[0]![0]!.params.source).toBe("B1:B500");
+      expect(server.edits[0]![1]!.params.source).toBe("B1:B500");
 
       // Without permission the cells wait for another Ctrl+C.
       writeText.mockRejectedValue(new Error("denied"));
@@ -1702,7 +1723,7 @@ describe("row heights, hidden rows and columns, frozen panes", () => {
     select("D3");
     clipboard("paste", data);
     await idle(1);
-    expect(server.edits[0]![0]!.op).toBe("set_range");
+    expect(server.edits[0]!.map(({ op }) => op)).toEqual(["copy_formats", "set_range"]);
     expect(td("B3").textContent).toBe("7");
 
     select("B3");
@@ -1771,5 +1792,134 @@ describe("row heights, hidden rows and columns, frozen panes", () => {
     } finally {
       Reflect.deleteProperty(navigator, "clipboard");
     }
+  });
+
+  // --- paste with formatting, paste values (T113h) ---
+  it("pastes formatting and merged cells within the document, also on another sheet", async () => {
+    const sheets = defaultSheets();
+    sheets[0]!.merged = ["A5:B6"];
+    sheets[0]!.cells.set("A5", "合併");
+    sheets[0]!.styles = new Map([["A5", { bold: true }]]);
+    await mount("xlsx", sheets);
+    await ready();
+    select("A5:B6");
+    const { data } = clipboard("copy");
+    expect(data.get("text/plain")).toBe("合併");
+    select("D9");
+    clipboard("paste", data);
+    await idle(1);
+    expect(server.edits[0]).toEqual([
+      { op: "copy_formats", params: { sheet: "資料", range: "A5:B6", to: "D9:E10", to_sheet: 0 } },
+      { op: "set_range", params: { sheet: 0, top_left: "D9", rows: [["合併", null], [null, null]] } },
+    ]);
+    expect(td("D9").rowSpan).toBe(2);
+    expect(td("D9").classList.contains("bold")).toBe(true);
+    expect(btn("sheet-undo").title).toContain("貼上格式");
+
+    // Sheets that are added or undone do not matter: the copied sheet is found by its name.
+    tid("sheet-add").click();
+    await idle(2);
+    select("B2");
+    clipboard("paste", data);
+    await idle(3);
+    expect(server.edits[2]![0]!.params).toEqual({ sheet: "資料", range: "A5:B6", to: "B2:C3", to_sheet: 1 });
+    btn("sheet-undo").click();
+    await idle(2);
+    clipboard("paste", data);
+    await idle(3);
+    expect(server.edits[3]![0]!.op).toBe("copy_formats");
+  });
+
+  it("keeps merged cells under a single pasted cell and refuses to cut them", async () => {
+    const sheets = defaultSheets();
+    sheets[0]!.merged = ["A5:B6"];
+    await mount("xlsx", sheets);
+    await ready();
+    select("B1:B2");
+    let { data } = clipboard("copy");
+    select("A5:B6");
+    clipboard("paste", data);
+    expect(notices()).toContain("一部分");
+    expect(server.edits).toHaveLength(0);
+    select("B1");
+    ({ data } = clipboard("copy"));
+    select("A5:B6");
+    clipboard("paste", data);
+    await idle(1);
+    expect(server.edits[0]![0]!.params).toMatchObject({ range: "B1", to: "A5" });
+  });
+
+  it("pastes values only with Ctrl+Shift+V", async () => {
+    await mount();
+    await ready();
+    select("B3");
+    const { data } = clipboard("copy");
+    select("D1");
+    key(grid(), "V", { ctrlKey: true, shiftKey: true });
+    // Browsers pass on nothing but the text then.
+    clipboard("paste", plain(data.get("text/plain")!));
+    await idle(1);
+    expect(server.edits[0]).toEqual([{ op: "set_range", params: { sheet: 0, top_left: "D1", rows: [[7]] } }]);
+    // The next Ctrl+V takes everything again.
+    clipboard("paste", data);
+    await idle(2);
+    expect(server.edits[1]!.map(({ op }) => op)).toEqual(["copy_formats", "set_range"]);
+
+    select("B1");
+    const moved = clipboard("cut").data;
+    key(grid(), "V", { ctrlKey: true, shiftKey: true });
+    clipboard("paste", plain(moved.get("text/plain")!));
+    expect(notices()).toContain("剪下的儲存格只能連同格式移動");
+    expect(server.edits).toHaveLength(2);
+  });
+
+  it("pastes values only from the menu", async () => {
+    await mount();
+    await ready();
+    const readText = vi.fn().mockResolvedValueOnce("7").mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", { value: { readText }, configurable: true });
+    try {
+      select("B3");
+      clipboard("copy");
+      select("D1");
+      mouse(td("D1"), "contextmenu");
+      tid("cell-menu-paste-values").click();
+      await idle(1);
+      expect(server.edits[0]).toEqual([{ op: "set_range", params: { sheet: 0, top_left: "D1", rows: [[7]] } }]);
+      mouse(td("D1"), "contextmenu");
+      tid("cell-menu-paste-values").click();
+      await vi.waitFor(() => expect(notices()).toContain("請改按 Ctrl+Shift+V"));
+      expect(server.edits).toHaveLength(1);
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("pastes without formatting once the copied cells may be elsewhere", async () => {
+    await mount();
+    await ready();
+    select("B1:B2");
+    let { data } = clipboard("copy");
+    select("5:5");
+    mouse(grid(), "contextmenu");
+    tid("cell-menu-insert-rows").click();
+    await idle(1);
+    select("D1");
+    clipboard("paste", data);
+    await idle(2);
+    expect(server.edits[1]!.map(({ op }) => op)).toEqual(["set_range"]);
+    expect(notices()).toContain("只貼上內容，不含格式");
+
+    // Pasted over a part of itself, the original formatting is gone.
+    select("B1:B2");
+    ({ data } = clipboard("copy"));
+    select("B2");
+    clipboard("paste", data);
+    await idle(3);
+    expect(server.edits[2]![0]!.op).toBe("copy_formats");
+    select("F1");
+    clipboard("paste", data);
+    await idle(4);
+    expect(server.edits[3]!.map(({ op }) => op)).toEqual(["set_range"]);
   });
 });

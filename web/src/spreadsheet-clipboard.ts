@@ -1,14 +1,15 @@
 /**
- * Copy, cut and paste of the spreadsheet view (T113f, T113g), free of DOM access: cells as tab
+ * Copy, cut and paste of the spreadsheet view (T113f-T113h), free of DOM access: cells as tab
  * separated text (the clipboard format shared by spreadsheet applications), and the
- * `set_range` operations that paste them. Cut cells are moved by the server (`move_range`).
+ * `set_range` operations that paste them. Within a document the server also copies their
+ * formatting (`copy_formats`). Cut cells are moved by the server (`move_range`).
  *
  * Copied cells are also remembered in this module, because text carries neither formulas
  * nor types. The clipboard gets the id of the remembered copy ({@link CLIP_TYPE}), so
  * something copied elsewhere in the meantime is never mistaken for it.
  */
 
-import type { CellData, EditOperation } from "./api";
+import type { CellData, EditHistory, EditOperation } from "./api";
 import {
   cellName,
   displayText,
@@ -33,11 +34,23 @@ const MAX_RANGE_ROWS = 10_000;
 /** A value in the rows of `set_range`: plain, or with the type that JSON lacks. */
 export type PasteValue = CellValue | { type: "text" | "date"; value: string };
 
+/** Where the formatting of copied cells is read from when they are pasted. */
+export interface FormatSource {
+  /** By name, because the position of a sheet changes more often. */
+  sheet: string;
+  /** Version of the document that the cells were copied from. */
+  version: number;
+}
+
 /** Copied cells. */
 export interface Clip {
   id: string;
   doc: string;
   range: CellRange;
+  /** One merged cell was copied: its whole range, while `range` is its top-left cell. */
+  merge?: CellRange;
+  /** Unset when the formatting cannot be copied (any more). */
+  formats?: FormatSource;
   /** What the clipboard holds as text. */
   text: string;
   cells: (CellData | undefined)[][];
@@ -57,11 +70,14 @@ export function forgetClip(): void {
   remembered = null;
 }
 
-/** The remembered copy when the clipboard (its {@link CLIP_TYPE} and text) still holds it. */
-export function copiedCells(id: string, text: string): Clip | null {
+/**
+ * The remembered copy when the clipboard (its {@link CLIP_TYPE} and text) still holds it.
+ * With `byText` the text is enough: browsers withhold other types when pasting as plain text.
+ */
+export function copiedCells(id: string, text: string, byText = false): Clip | null {
   if (!remembered) return null;
   if (id) return id === remembered.id ? remembered : null;
-  return remembered.textOnly && remembered.text === text.replace(/\r\n?/g, "\n") ? remembered : null;
+  return (byText || remembered.textOnly) && remembered.text === text.replace(/\r\n?/g, "\n") ? remembered : null;
 }
 
 /** Copy the cells of `range`. */
@@ -128,10 +144,13 @@ function cellValue(cell: CellData | undefined, formulas: boolean): PasteValue {
   return type !== "error" && /^[=#]/.test(value) ? { type: "text", value } : value;
 }
 
-/** Values to paste, and the range that their formulas were copied from. */
+/** Values to paste. */
 export interface PasteBlock {
   rows: PasteValue[][];
+  /** The range that the formulas were copied from. */
   source?: CellRange;
+  /** The cells to copy the formatting and merged ranges from. */
+  formats?: { sheet: string; range: CellRange };
 }
 
 /** The values of text copied in another program. */
@@ -139,11 +158,64 @@ export function textBlock(text: string): PasteBlock {
   return { rows: parseTsv(text).map((row) => row.map(textValue)) };
 }
 
-/** The values of copied cells pasted into `doc`; another document gets results instead of formulas. */
-export function clipBlock(clip: Clip, doc: string): PasteBlock {
-  const formulas = clip.doc === doc;
-  const rows = clip.cells.map((row) => row.map((cell) => cellValue(cell, formulas)));
-  return formulas && clip.cells.some((row) => row.some((cell) => cell?.formula)) ? { rows, source: clip.range } : { rows };
+/**
+ * The copied cells to paste into `doc`. Another document, and `valuesOnly`, get results
+ * instead of formulas and no formatting.
+ */
+export function clipBlock(clip: Clip, doc: string, valuesOnly = false): PasteBlock {
+  const whole = clip.doc === doc && !valuesOnly;
+  let rows = clip.cells.map((row) => row.map((cell) => cellValue(cell, whole)));
+  if (!whole) return { rows };
+  const range = (clip.formats && clip.merge) ?? clip.range;
+  if (range !== clip.range) {
+    // The cells covered by a merge are empty.
+    const value = rows[0]![0]!;
+    rows = Array.from({ length: range.bottom - range.top + 1 }, (_, r) =>
+      Array.from({ length: range.right - range.left + 1 }, (_, c) => (r || c ? null : value)),
+    );
+  }
+  return {
+    rows,
+    ...(clip.cells.some((row) => row.some((cell) => cell?.formula)) && { source: range }),
+    ...(clip.formats && { formats: { sheet: clip.formats.sheet, range } }),
+  };
+}
+
+/** Operations that leave every cell, and the merged ranges, of an existing sheet where they are. */
+const KEEPS_PLACES: ReadonlySet<string> = new Set([
+  "set_cell",
+  "set_range",
+  "clear_range",
+  "copy_formats",
+  "add_sheet",
+  "copy_sheet",
+  "move_sheet",
+  "set_font",
+  "set_fill",
+  "set_alignment",
+  "set_number_format",
+  "set_column_width",
+  "set_row_height",
+  "set_hidden",
+  "freeze_panes",
+]);
+
+/** Whether the cells copied from `version` are certainly still in the same place. */
+export function samePlaces(history: EditHistory, version: number): boolean {
+  if (version === history.version) return true;
+  for (const steps of [history.undo, history.redo]) {
+    const at = steps.findIndex((step) => step.version === version);
+    // The steps from there on lie between that version and the current one.
+    if (at >= 0) return steps.slice(at).every((step) => step.operations.every((op) => KEEPS_PLACES.has(op)));
+  }
+  return false;
+}
+
+/** Whether pasting into `target` of the sheet named `sheet` leaves other formatting in the copied cells. */
+export function overwritesFormats(block: PasteBlock, sheet: string, target: CellRange): boolean {
+  if (block.formats?.sheet !== sheet || !intersects(block.formats.range, target)) return false;
+  const { top, left } = block.formats.range;
+  return (target.top - top) % block.rows.length !== 0 || (target.left - left) % block.rows[0]!.length !== 0;
 }
 
 /**
@@ -170,6 +242,13 @@ export function pasteProblem(block: PasteBlock, target: CellRange, merges: reado
   const [height, width] = [block.rows.length, block.rows[0]!.length];
   for (const merge of merges) {
     if (!intersects(merge, target)) continue;
+    if (block.formats) {
+      // Merged ranges are replaced as a whole; a single cell may be pasted into one.
+      const inside = merge.top >= target.top && merge.bottom <= target.bottom && merge.left >= target.left && merge.right <= target.right;
+      const single = rangeSize(target) === 1 && merge.top === target.top && merge.left === target.left;
+      if (inside || single) continue;
+      return `無法貼上：只會覆蓋合併儲存格 ${rangeName(merge)} 的一部分，請先取消合併`;
+    }
     for (let row = Math.max(merge.top, target.top); row <= Math.min(merge.bottom, target.bottom); row++) {
       for (let col = Math.max(merge.left, target.left); col <= Math.min(merge.right, target.right); col++) {
         if (row === merge.top && col === merge.left) continue;
@@ -182,13 +261,17 @@ export function pasteProblem(block: PasteBlock, target: CellRange, merges: reado
   return null;
 }
 
-/** The operations that write `block`, repeated as needed, into `target` of sheet `sheet`. */
+/** The operations that write `block`, repeated as needed, into `target` of sheet `sheet`; formatting comes first. */
 export function pasteOperations(sheet: number, block: PasteBlock, target: CellRange): EditOperation[] {
   const { rows, source } = block;
   const height = rows.length;
   const across = (target.right - target.left + 1) / rows[0]!.length;
   const total = target.bottom - target.top + 1;
   const out: EditOperation[] = [];
+  if (block.formats) {
+    const { sheet: from, range } = block.formats;
+    out.push({ op: "copy_formats", params: { sheet: from, range: rangeName(range), to: rangeName(target), to_sheet: sheet } });
+  }
   for (let done = 0; done < total; ) {
     // Each operation starts a repetition, unless one is too long for an operation.
     const from = done % height;

@@ -12,6 +12,7 @@ from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
 from openpyxl.worksheet.cell_range import CellRange
 from openpyxl.worksheet.worksheet import Worksheet
 
+from anydoc.formats.xlsx import copy_formats as _copy_formats
 from anydoc.formats.xlsx.move import move_cells
 from anydoc.formats.xlsx.structure import (
     delete_references,
@@ -192,6 +193,15 @@ def move_range(ws: Worksheet, cell_range: str, top_left: str, dest: Worksheet | 
     if ":" in corner:
         raise ValueError(f"Invalid cell reference: {top_left!r}")
     return move_cells(ws, ref, dest if dest is not None else ws, corner)
+
+
+def copy_formats(ws: Worksheet, cell_range: str, to: str, dest: Worksheet | None = None) -> str:
+    """Give ``to`` (of sheet ``dest``) the formatting and merged ranges of ``cell_range``.
+
+    Returns the range formatted. See :mod:`anydoc.formats.xlsx.copy_formats`.
+    """
+    target = dest if dest is not None else ws
+    return _copy_formats.copy_formats(ws, _norm(cell_range), target, _norm(to))
 
 
 def merge_cells(ws: Worksheet, cell_range: str) -> str:

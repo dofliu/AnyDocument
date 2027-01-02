@@ -1,14 +1,16 @@
 import { describe, expect, it } from "vitest";
-import type { CellData } from "../src/api";
+import type { CellData, EditHistory } from "../src/api";
 import {
   clipBlock,
   copiedCells,
   makeClip,
+  overwritesFormats,
   parseTsv,
   pasteOperations,
   pasteProblem,
   pasteRange,
   rememberClip,
+  samePlaces,
   textBlock,
   toTsv,
   type PasteBlock,
@@ -133,5 +135,63 @@ describe("pasting", () => {
       ["A22001", 2_000, 10_000, "C10005:C12004"],
     ]);
     expect(parts(3, "A1:A12000")).toEqual([["A1", 9_999, 0, "C5:C7"], ["A10000", 2_001, 0, "C5:C7"]]);
+  });
+});
+
+describe("formatting", () => {
+  const clip = {
+    ...makeClip("d1", range("B2"), cellMap({ B2: { value: 3, type: "formula", formula: "=A1+1" } })),
+    merge: range("B2:C3"),
+    formats: { sheet: "資料", version: 1 },
+  };
+
+  it("is copied with the whole merged cell, but not with values only or to another document", () => {
+    expect(clipBlock(clip, "d1")).toEqual({
+      rows: [["=A1+1", null], [null, null]],
+      source: range("B2:C3"),
+      formats: { sheet: "資料", range: range("B2:C3") },
+    });
+    expect(clipBlock(clip, "d1", true)).toEqual({ rows: [[3]] });
+    expect(clipBlock(clip, "d2")).toEqual({ rows: [[3]] });
+    const { formats: _, ...unformatted } = clip;
+    expect(clipBlock(unformatted, "d1")).toEqual({ rows: [["=A1+1"]], source: range("B2") });
+  });
+
+  it("recognises the copy by its text when pasted as plain text", () => {
+    rememberClip(clip);
+    expect(copiedCells("", "3", true)).toBe(clip);
+    expect(copiedCells("", "4", true)).toBeNull();
+  });
+
+  it("replaces merged cells as a whole only", () => {
+    const block = clipBlock(clip, "d1");
+    expect(pasteProblem(block, range("E5:F6"), [range("E5:F5")])).toBeNull();
+    expect(pasteProblem(block, range("E5:F6"), [range("F6:G6")])).toContain("F6:G6");
+    const single: PasteBlock = { rows: [[1]], formats: { sheet: "資料", range: range("A1") } };
+    expect(pasteProblem(single, range("E5"), [range("E5:F6")])).toBeNull();
+    expect(pasteProblem(single, range("F6"), [range("E5:F6")])).toContain("E5:F6");
+  });
+
+  it("knows from the history whether cells may have been moved", () => {
+    const step = (version: number, ...operations: string[]) => ({ version, operations, time: "t", size: 1 });
+    const history: EditHistory = {
+      id: "d1",
+      version: 5,
+      can_undo: true,
+      can_redo: true,
+      undo: [step(2, "insert_rows"), step(3, "set_cell", "copy_formats"), step(4, "add_sheet")],
+      redo: [step(7, "merge_cells"), step(6, "set_range")],
+    };
+    const kept = [1, 2, 3, 4, 5, 6, 7].map((version) => samePlaces(history, version));
+    expect(kept).toEqual([false, false, true, true, true, true, false]);
+  });
+
+  it("notices when pasting changes the copied cells themselves", () => {
+    const block: PasteBlock = { rows: [[1], [2]], formats: { sheet: "資料", range: range("A1:A2") } };
+    expect(overwritesFormats(block, "資料", range("A2:A3"))).toBe(true);
+    expect(overwritesFormats(block, "資料", range("A1:B4"))).toBe(false);
+    expect(overwritesFormats(block, "資料", range("C2:C3"))).toBe(false);
+    expect(overwritesFormats(block, "其他", range("A2:A3"))).toBe(false);
+    expect(overwritesFormats({ rows: [[1]] }, "資料", range("A1"))).toBe(false);
   });
 });

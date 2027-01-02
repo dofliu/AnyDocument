@@ -69,6 +69,7 @@ def test_xlsx_is_editable_and_lists_operations() -> None:
         "set_range",
         "clear_range",
         "move_range",
+        "copy_formats",
         "add_sheet",
         "delete_sheet",
         "rename_sheet",
@@ -195,6 +196,38 @@ def test_move_range_is_validated(tmp_path: Path) -> None:
     _invalid(path, _op("move_range", range="A1:ZZ1000", top_left="B1"), match="spans more than")
     _invalid(path, _op("move_range", range="A:B", top_left="C2"), match="does not fit")
     _invalid(path, _op("move_range", range="A1", top_left="B1", to_sheet="無"), match="無")
+
+
+def test_copy_formats(tmp_path: Path) -> None:
+    path = _xlsx(tmp_path)
+    _apply(
+        path,
+        _op("set_range", top_left="G1", rows=[["標題", None], [0.5, 1]]),
+        _op("set_font", range="G1", bold=True),
+        _op("set_number_format", range="G2:H2", format="percent"),
+        _op("merge_cells", range="G1:H1"),
+        _op("add_sheet", title="123"),
+    )
+    # As pasting does: the formatting first, then the values into the new merged ranges.
+    _apply(
+        path,
+        _op("copy_formats", range="G1:H2", to="B2:C5", to_sheet="123"),
+        _op("set_range", sheet="123", top_left="B2", rows=[["a", None], [1, 2]] * 2),
+    )
+    ws = load_workbook(path)["123"]
+    assert sorted(r.coord for r in ws.merged_cells.ranges) == ["B2:C2", "B4:C4"]
+    assert ws["B4"].font.bold and ws["B4"].value == "a"
+    assert (ws["C5"].value, ws["C5"].number_format) == (2, "0%")
+
+
+def test_copy_formats_is_validated(tmp_path: Path) -> None:
+    path = _xlsx(tmp_path)
+    _invalid(path, _op("copy_formats", range="A1"), match="to")
+    _invalid(path, _op("copy_formats", range="A1:ZZ1000", to="A1"), match="spans more than")
+    _invalid(path, _op("copy_formats", range="A1", to="A1:ZZ1000"), match="spans more than")
+    _invalid(path, _op("copy_formats", range="A1:A2", to="C1:C3"), match="whole number")
+    _invalid(path, _op("copy_formats", range="A1", to="C:C"), match="Invalid cell reference")
+    _invalid(path, _op("copy_formats", range="A1", to="B1", to_sheet="無"), match="無")
 
 
 def test_set_range_limits_are_validated(tmp_path: Path) -> None:

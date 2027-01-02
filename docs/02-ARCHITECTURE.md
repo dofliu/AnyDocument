@@ -203,6 +203,10 @@ Python 版本：**≥ 3.11**（容器內為 3.13）。
   → 跟著移動；完整位於目的地 → `#REF!`；邊緣往外移 → 擴大；其餘不變），公式文字由 `move_formula` 改寫，走訪沿用 `structure` 的
   `_rewrite_*`。所有檢查在變更前完成。條件式格式與資料驗證的公式相對於範圍左上角，以 `spread` 表示同一段文字被多少列欄使用。
   前端只送出一個 `move_range`，不自行搬移內容；剪下狀態屬於檢視，文件有任何其他變更即取消。
+- 貼上時帶入格式（T113h）：`anydoc.formats.xlsx.copy_formats`，編輯操作 `copy_formats`（樣式與合併儲存格，不含值；`to` 為左上角或來源整數倍的範圍）。
+  前端貼上時先送 `copy_formats` 再送 `set_range`（同一復原步驟），目的地完整涵蓋的合併儲存格被取代，只涵蓋一部分則拒絕。格式在貼上時才由伺服器
+  自來源讀取，因此 `Clip.formats` 記錄來源工作表名稱與文件版本，`samePlaces` 由版本歷史判斷其間的操作是否可能搬動儲存格；不確定時只貼上內容
+  並說明。新增編輯操作時，若不會搬動儲存格或合併範圍，應加入 `KEEPS_PLACES`。「只貼上值」（Ctrl+Shift+V）時瀏覽器只提供純文字，改以文字比對本次複製。
 - 編輯端點（`anydoc.server.edits`，可脫離框架單獨使用）：`GET /docs/{id}/operations`（該格式可用操作與參數 JSON Schema）、
   `POST /docs/{id}/edit`（body `{"operations": [{"op": "rotate_pages", "params": {...}}]}`，最多 100 個，依序套用為一個可復原步驟，
   任一失敗則文件不變；參數以 pydantic 白名單模型驗證（`extra="forbid"`），不開放 `font_path`、`password` 等伺服器端選項）、

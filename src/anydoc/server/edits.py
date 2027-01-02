@@ -594,6 +594,15 @@ class _XlsxMoveRange(_XlsxRange):
     )
 
 
+class _XlsxCopyFormats(_XlsxRange):
+    to: _CellRange = Field(
+        description="New top-left cell, or a range to fill with repetitions of `range`."
+    )
+    to_sheet: _Sheet | None = Field(
+        default=None, description="Sheet of `to` (index or name); the same sheet if unset."
+    )
+
+
 _Title = Field(min_length=1, max_length=31)
 
 
@@ -1911,6 +1920,13 @@ def _xlsx_rows(kwargs: dict[str, Any]) -> dict[str, Any]:
     return {**kwargs, "rows": rows}
 
 
+def _xlsx_formats(kwargs: dict[str, Any]) -> dict[str, Any]:
+    corners = [_XLSX_REF.fullmatch(c) for c in str(kwargs["to"]).split(":")]
+    if all(corners) and _xlsx_cell_count(None, kwargs["to"]) > MAX_XLSX_CELLS:
+        raise ValueError(f"{kwargs['to']} spans more than {MAX_XLSX_CELLS} cells")
+    return kwargs
+
+
 def _xlsx_cols_at(kwargs: dict[str, Any]) -> dict[str, Any]:
     at = kwargs["at"]
     return {**kwargs, "at": at if isinstance(at, int) else _xlsx_col_index(at)}
@@ -1974,6 +1990,12 @@ _XLSX_OPERATIONS: tuple[tuple[str, str, type[BaseModel], _Apply], ...] = (
         "Move cells (cut and paste); references follow, those to overwritten cells are lost.",
         _XlsxMoveRange,
         _xlsx_call("move_range", limit="cell_range"),
+    ),
+    (
+        "copy_formats",
+        "Copy formatting and merged ranges, but no values.",
+        _XlsxCopyFormats,
+        _xlsx_call("copy_formats", limit="cell_range", prepare=_xlsx_formats),
     ),
     ("add_sheet", "Add an empty sheet.", _XlsxAddSheet, _xlsx_call("add_sheet")),
     ("delete_sheet", "Delete a sheet.", _XlsxTarget, _xlsx_call("delete_sheet")),

@@ -2,7 +2,8 @@
  * Spreadsheet view (T113): a virtualised cell grid with column/row headers, sheet
  * tabs (add, rename, copy, move, delete), a name box and formula bar, cell editing,
  * a formatting toolbar, column and row resizing, merged cells, frozen panes,
- * inserting/deleting/hiding rows and columns (context menu), copying and moving cells, and undo/redo.
+ * inserting/deleting/hiding rows and columns (context menu), copying (with or
+ * without formatting) and moving cells, and undo/redo.
  *
  * Cells come from `GET /docs/{id}/cells` in blocks of rows; sheets from
  * `GET /docs/{id}/sheets`. Editing (XLSX only) sends operations such as `set_cell`,
@@ -24,10 +25,12 @@ import {
   moveOperation,
   moveProblem,
   movedRange,
+  overwritesFormats,
   pasteOperations,
   pasteProblem,
   pasteRange,
   rememberClip,
+  samePlaces,
   textBlock,
   type Clip,
   type CutCells,
@@ -108,6 +111,7 @@ const OPERATION_LABELS: Readonly<Record<string, string>> = {
   set_cell: "編輯儲存格",
   set_range: "寫入範圍",
   move_range: "移動儲存格",
+  copy_formats: "貼上格式",
   clear_range: "清除內容",
   add_sheet: "新增工作表",
   rename_sheet: "重新命名工作表",
@@ -166,6 +170,8 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   let prepared: { generation: number; clip: Clip } | null = null;
   /** Cells that the next paste moves here; any other change of the document cancels it. */
   let cut: (CutCells & { clip: string }) | null = null;
+  /** Ctrl+Shift+V was pressed: the paste event that follows is for values only. */
+  let valuesOnly = false;
   let editing: { pos: CellPos; mode: EditMode } | null = null;
   let barEditing = false;
   let dragging: "cells" | "rows" | "cols" | null = null;
@@ -977,6 +983,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     if (operation) {
       items.push(menuItem(operation.op === "merge_cells" ? "合併儲存格" : "取消合併儲存格", "cell-menu-merge", toggleMerge));
     }
+    items.push(menuItem("只貼上值 (Ctrl+Shift+V)", "cell-menu-paste-values", () => void pasteValues()));
     const opened = showMenu("列與欄選單", "cell-menu", items, scroller);
     // Keep the menu inside the window.
     opened.style.left = `${Math.max(0, Math.min(x, window.innerWidth - opened.offsetWidth))}px`;
@@ -1195,6 +1202,16 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     updateControls();
   }
 
+  /** Copy `range`; the current state of the document has to match `source`. */
+  function clipOf(range: CellRange, source: ReadonlyMap<string, CellData>): Clip {
+    const clip = makeClip(doc.id, range, source);
+    const merge = merges.find(({ top, left }) => top === range.top && left === range.left);
+    if (merge && rangeSize(range) === 1) clip.merge = merge;
+    const name = sheet()?.name;
+    if (editable && history && name !== undefined) clip.formats = { sheet: name, version: history.version };
+    return clip;
+  }
+
   /** Remember what is on the clipboard now; with `moves` the next paste moves those cells. */
   function keepClip(clip: Clip, moves: CutCells | null): void {
     rememberClip(clip);
@@ -1216,7 +1233,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     }
     let clip: Clip | null = null;
     if (prepared?.generation === generation && rangeName(prepared.clip.range) === rangeName(range)) clip = { ...prepared.clip, textOnly: false };
-    else if (range.right <= extent.columns && rowsLoaded(range)) clip = makeClip(doc.id, range, cells);
+    else if (range.right <= extent.columns && rowsLoaded(range)) clip = clipOf(range, cells);
     if (!clip) {
       void takeLater(range, moves);
       return;
@@ -1247,7 +1264,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
       const corners = [cellName({ row: range.top, col: range.left }), cellName({ row: range.bottom, col: range.right })];
       const list = await ctx.api.cells(doc.id, sheetIndex, corners.join(":"));
       if (disposed || gen !== generation) return;
-      const clip = { ...makeClip(doc.id, range, new Map(list.cells.map((cell) => [cell.coordinate, cell]))), textOnly: true };
+      const clip = { ...clipOf(range, new Map(list.cells.map((cell) => [cell.coordinate, cell]))), textOnly: true };
       try {
         await navigator.clipboard.writeText(clip.text);
       } catch {
@@ -1269,18 +1286,41 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
   const onPaste = (event: ClipboardEvent) => {
     if (!gridHasFocus() || !editable) return;
     event.preventDefault();
+    const [id, text] = [CLIP_TYPE, "text/plain"].map((type) => event.clipboardData?.getData(type) ?? "");
+    pasteCells(id!, text!, valuesOnly);
+    valuesOnly = false;
+  };
+
+  /** Paste values without formulas and formatting from the menu, where no paste event helps. */
+  async function pasteValues(): Promise<void> {
+    let text: string;
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      // Not allowed, or no secure context.
+      if (!disposed) ctx.notify("瀏覽器不允許讀取剪貼簿，請改按 Ctrl+Shift+V", "error");
+      return;
+    }
+    if (!disposed) pasteCells("", text, true);
+  }
+
+  /** Paste the clipboard (its {@link CLIP_TYPE} and text) at the selection. */
+  function pasteCells(id: string, text: string, values: boolean): void {
     if (busy) return;
-    const text = event.clipboardData?.getData("text/plain") ?? "";
-    const clip = copiedCells(event.clipboardData?.getData(CLIP_TYPE) ?? "", text);
+    const clip = copiedCells(id, text, values);
     if (!clip && text === "") {
       ctx.notify("剪貼簿沒有可貼上的文字");
       return;
     }
     if (clip && cut?.clip === clip.id) {
-      moveCut(cut);
+      if (values) ctx.notify("剪下的儲存格只能連同格式移動；要只貼上值請改用複製", "error");
+      else moveCut(cut);
       return;
     }
-    const block = clip ? clipBlock(clip, doc.id) : textBlock(text);
+    // The formatting is read from the sheet, so the cells must still be there.
+    const moved = clip?.doc === doc.id && clip.formats !== undefined && !(history && samePlaces(history, clip.formats.version));
+    if (moved) delete clip.formats;
+    const block = clip ? clipBlock(clip, doc.id, values) : textBlock(text);
     const target = pasteRange(block, selected(), selection.span !== undefined || selectedMerge() !== undefined);
     const problem = pasteProblem(block, target, merges);
     if (problem) {
@@ -1289,10 +1329,12 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
     }
     void run(async () => {
       await ctx.api.edit(doc.id, pasteOperations(sheetIndex, block, target));
+      if (clip && overwritesFormats(block, sheet()!.name, target)) delete clip.formats;
+      if (moved && !values) ctx.notify("複製後工作表的結構已變更，因此只貼上內容，不含格式");
       // Show what was written; the top-left cell stays the active one.
       selection = { anchor: { row: target.bottom, col: target.right }, focus: { row: target.top, col: target.left } };
     });
-  };
+  }
 
   /** Move the cells that were cut to the selection; everything that refers to them follows. */
   function moveCut(moved: NonNullable<typeof cut>): void {
@@ -1588,6 +1630,7 @@ export function renderSpreadsheet(host: HTMLElement, ctx: AppContext, doc: Docum
       return;
     }
     const mod = key.ctrlKey || key.metaKey;
+    valuesOnly = mod && key.shiftKey && key.key.toLowerCase() === "v";
     const page = Math.max(1, Math.floor((viewportHeight() - axes.rows.offset(frozen.rows + 1)) / ROW_HEIGHT) - 1);
     const move = (dRow: number, dCol: number, extend = key.shiftKey) =>
       setSelection(moveOverMerges(selection, dRow, dCol, extend, MAX_ROW, MAX_GRID_COLUMNS, merges, axes));
