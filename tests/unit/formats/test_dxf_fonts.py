@@ -118,7 +118,11 @@ def test_cjk_glyphs_use_fallback_outlines() -> None:
 
 
 def test_latin_glyphs_unchanged() -> None:
-    plain = TTFontRenderer(ezdxf_fonts.font_manager.get_ttf_font("DejaVuSans.ttf"))
+    # ezdxf's fallback is host-dependent: DejaVuSansCondensed.ttf is preferred over
+    # DejaVuSans.ttf when both are installed (typical on GitHub-hosted runners).
+    # Compare against whichever face `_fallback_cache()` actually loaded.
+    fallback_name = ezdxf_fonts.font_manager.fallback_font_name()
+    plain = TTFontRenderer(ezdxf_fonts.font_manager.get_ttf_font(fallback_name))
     dxf_fonts.install_cjk_fallback()
     cache = _fallback_cache()
     expected = plain.get_glyph_path("A").control_vertices()
