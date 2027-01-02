@@ -22,6 +22,7 @@
 | [docs/02-ARCHITECTURE.md](docs/02-ARCHITECTURE.md) | 系統架構、模組設計、技術選型 |
 | [docs/03-ROADMAP.md](docs/03-ROADMAP.md) | **工作清單**：Routine 每次執行完成其中一項 |
 | [docs/04-TESTING.md](docs/04-TESTING.md) | 測試策略與測試報告格式 |
+| [docs/05-DESIGN.md](docs/05-DESIGN.md) | Web 介面設計規範（色彩、版面、元件） |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | 每次執行的進度日誌 |
 | [docs/test-reports/](docs/test-reports/) | 每次執行產生的測試報告 |
 | [CLAUDE.md](CLAUDE.md) | 自動開發 Routine 的執行規範 |

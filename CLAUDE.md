@@ -10,6 +10,7 @@
 3. `docs/01-PROJECT-CHARTER.md` — 範圍與功能對照表
 4. `docs/04-TESTING.md` — 測試策略與報告格式
 5. `docs/PROGRESS.md` — 最近幾次執行的結果（了解上次狀況）
+6. `docs/05-DESIGN.md` — 介面設計規範（工作涉及 `web/` 介面時必讀且必須遵守）
 
 ## 每次執行流程（一次只做一項工作）
 
